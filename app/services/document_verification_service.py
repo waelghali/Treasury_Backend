@@ -196,8 +196,9 @@ class DocumentVerificationService:
                 import fitz
                 doc = fitz.open(stream=file_bytes, filetype="pdf")
                 pages_text = [page.get_text() for page in doc]
+                has_embedded_images = any(page.get_images(full=False) for page in doc)
                 extracted = "\n".join(pages_text).strip()
-                if len(extracted) > 40:
+                if len(extracted) > 40 and not has_embedded_images:
                     logger.info(f"Fast PDF extraction succeeded: {len(extracted)} chars from {file_name}")
                     return extracted
             except Exception as e:
@@ -312,6 +313,8 @@ class DocumentVerificationService:
         file_sha256: Optional[str] = None,
         existing_doc_hashes: Optional[List[Dict[str, Any]]] = None,
         alternate_bank_names: Optional[List[str]] = None,
+        file_bytes: Optional[bytes] = None,
+        mime_type: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Verifies Delivery Evidence document:
@@ -328,7 +331,8 @@ class DocumentVerificationService:
         norm_user_delivery_str = _normalize_date(user_delivery_date)
 
         extracted_data = cls._call_gemini_delivery_prompt(
-            raw_text, expected_bank_name, norm_issue_date_str, instruction_serial, lg_number
+            raw_text, expected_bank_name, norm_issue_date_str, instruction_serial, lg_number,
+            file_bytes=file_bytes, mime_type=mime_type,
         )
 
         if not extracted_data:
@@ -485,6 +489,8 @@ class DocumentVerificationService:
         existing_doc_hashes: Optional[List[Dict[str, Any]]] = None,
         alternate_bank_names: Optional[List[str]] = None,
         _pre_extracted_data: Optional[Dict[str, Any]] = None,
+        file_bytes: Optional[bytes] = None,
+        mime_type: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Verifies Bank Reply document:
@@ -510,7 +516,8 @@ class DocumentVerificationService:
 
         extracted_data = _pre_extracted_data or cls._call_gemini_bank_reply_prompt(
             raw_text, expected_bank_name, action_type, norm_expiry_str, expected_new_amount, lg_number,
-            pending_instructions=pending_instructions
+            pending_instructions=pending_instructions,
+            file_bytes=file_bytes, mime_type=mime_type,
         )
 
         if not extracted_data:
@@ -1040,11 +1047,32 @@ class DocumentVerificationService:
     # Gemini Prompts
     # ─────────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _build_gemini_contents(
+        genai_types: Any,
+        prompt: str,
+        file_bytes: Optional[bytes] = None,
+        mime_type: Optional[str] = None,
+    ) -> Any:
+        """Builds text-only or multimodal Gemini request contents when image/PDF bytes are provided."""
+        clean_mime = (mime_type or "").split(";")[0].strip().lower()
+        if file_bytes and clean_mime and (clean_mime == "application/pdf" or clean_mime.startswith("image/")):
+            return [prompt, genai_types.Part.from_bytes(data=file_bytes, mime_type=clean_mime)]
+        return prompt
+
     @classmethod
     def _call_gemini_delivery_prompt(
-        cls, raw_text: str, expected_bank: str, issue_date: Optional[str], serial: str, lg_num: str
+        cls,
+        raw_text: str,
+        expected_bank: str,
+        issue_date: Optional[str],
+        serial: str,
+        lg_num: str,
+        file_bytes: Optional[bytes] = None,
+        mime_type: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        if not raw_text or len(raw_text.strip()) < 15:
+        has_file = bool(file_bytes)
+        if not has_file and (not raw_text or len(raw_text.strip()) < 15):
             return None
 
         try:
@@ -1062,8 +1090,8 @@ EXPECTED PARAMETERS:
 - Expected Counterparty Bank: "{expected_bank}"
 - Instruction Issue Date: "{issue_date}"
 
-DOCUMENT TEXT (Extracted from user's scan):
-{raw_text[:12000]}
+DOCUMENT TEXT (Extracted from user's scan, may be partial if stamp is faint or overlapping):
+{(raw_text or '')[:12000]}
 
 AUDIT TASKS:
 1. LG Number Matching: Does this scanned document reference "{lg_num}"? Extract any and all LG / Guarantee numbers mentioned.
@@ -1076,9 +1104,12 @@ AUDIT TASKS:
    - "COURIER_WAYBILL" (Courier delivery slip e.g. Aramex / DHL / Bosta / Egypt Post)
    - "REGISTERED_MAIL_RECEIPT" (مسجل بعلم الوصول)
    - "UNRELATED_DOCUMENT" (Invoice, commercial contract, or unrelated document)
-5. Bank Receiving Stamp Detection:
+5. Bank Receiving Stamp Detection (Inspect BOTH the attached image/PDF visually if provided AND the extracted text):
    - CRITICAL RULE: Do NOT treat printed template text, blank signature lines, or form placeholders (such as "Signature and Stamp", "Signature:", "ختم وتوقيع", "Authorised Signatory", or blank underlines "____") as a stamp!
-   - A bank receiving stamp (خاتم وارد / استلام الفرع) is ONLY detected if there is evidence of an actual applied teller stamp with a date, branch name, or teller receiving note. If there is only printed boilerplate text like "Signature and Stamp" without an applied teller stamp, set is_bank_stamp_detected = false.
+   - A bank receiving stamp (خاتم وارد / استلام الفرع) IS detected if there is an applied ink/digital teller or back-office stamp — even if faint, rotated, or partially overlapping printed lines — such as:
+     * Bank/branch receiving stamps (e.g., "BACK OFFICE", "RECEIVED", "CIB", "SMART VILLAGE BR", branch name/code, "وارد", "استلام", "فرع", "خزينة")
+     * Timestamped teller/receiving date stamps (e.g., "2026 NOV 25 PM 12:19", "25 NOV 2026", "DD/MM/YYYY", etc.)
+   - If there is only printed boilerplate text like "Signature and Stamp" without an applied stamp, set is_bank_stamp_detected = false.
 
 Return a valid JSON object matching this schema:
 {{
@@ -1099,7 +1130,8 @@ Return a valid JSON object matching this schema:
             config = genai_types.GenerateContentConfig(
                 response_mime_type="application/json"
             )
-            response = _safe_generate_content_sync(client, "gemini-2.5-flash", prompt, config=config)
+            contents = cls._build_gemini_contents(genai_types, prompt, file_bytes=file_bytes, mime_type=mime_type)
+            response = _safe_generate_content_sync(client, "gemini-2.5-flash", contents, config=config)
             return json.loads(response.text)
         except Exception as e:
             logger.warning(f"Gemini delivery evidence extraction failed: {e}")
@@ -1115,8 +1147,11 @@ Return a valid JSON object matching this schema:
         exp_amount: Optional[float],
         lg_num: str,
         pending_instructions: Optional[List[Dict[str, Any]]] = None,
+        file_bytes: Optional[bytes] = None,
+        mime_type: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        if not raw_text or len(raw_text.strip()) < 15:
+        has_file = bool(file_bytes)
+        if not has_file and (not raw_text or len(raw_text.strip()) < 15):
             return None
 
         try:
@@ -1211,7 +1246,8 @@ Return a valid JSON object matching this schema:
             config = genai_types.GenerateContentConfig(
                 response_mime_type="application/json"
             )
-            response = _safe_generate_content_sync(client, "gemini-2.5-flash", prompt, config=config)
+            contents = cls._build_gemini_contents(genai_types, prompt, file_bytes=file_bytes, mime_type=mime_type)
+            response = _safe_generate_content_sync(client, "gemini-2.5-flash", contents, config=config)
             return json.loads(response.text)
         except Exception as e:
             logger.warning(f"Gemini bank reply extraction failed: {e}")
@@ -1227,9 +1263,12 @@ Return a valid JSON object matching this schema:
 
         applied_stamp_keywords = [
             "خاتم وارد", "استلام الفرع", "وارد بتاريخ", "تم الاستلام بتاريخ", "ختم استلام",
-            "استلمنا في", "incoming stamp", "received by branch", "teller stamp", "receipt stamp"
+            "استلمنا في", "incoming stamp", "received by branch", "teller stamp", "receipt stamp",
+            "back office", "smart village br", "وارد فرع", "تم الاستلام"
         ]
-        has_stamp = any(kw in text_lower for kw in applied_stamp_keywords)
+        has_stamp = any(kw in text_lower for kw in applied_stamp_keywords) or bool(
+            re.search(r'\b20\d{2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s+\d{1,2}\s+(?:am|pm)\b', text_lower)
+        )
 
         courier_keywords = ["aramex", "dhl", "bosta", "fedex", "egypt post", "البريد المصري", "علم وصول", "مسجل بعلم الوصول", "بوليصة شحن"]
         is_courier = any(kw in text_lower for kw in courier_keywords)

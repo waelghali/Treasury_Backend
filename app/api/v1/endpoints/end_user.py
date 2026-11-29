@@ -3557,6 +3557,8 @@ async def record_instruction_delivery_api(
                         file_sha256=file_sha256,
                         existing_doc_hashes=existing_hashes,
                         alternate_bank_names=alt_bank_names,
+                        file_bytes=file_bytes,
+                        mime_type=delivery_document_file.content_type,
                     )
 
                     if ai_verification.get("status") == "mismatch":
@@ -3623,7 +3625,8 @@ async def record_instruction_delivery_api(
                         "lg_number": db_instruction.lg_record.lg_number,
                         "serial_number": db_instruction.serial_number,
                         "override_reason": override_reason or "User proceeded despite AI mismatch",
-                        "delivery_date": str(delivery_date)
+                        "delivery_date": str(delivery_date),
+                        "mismatches": (ai_verification or {}).get("mismatches") or [],
                     },
                     customer_id=end_user_context.customer_id,
                     lg_record_id=db_instruction.lg_record.id,
@@ -3873,6 +3876,8 @@ async def record_bank_reply_api(
                         file_sha256=file_sha256,
                         existing_doc_hashes=existing_hashes,
                         alternate_bank_names=alt_bank_names,
+                        file_bytes=file_bytes,
+                        mime_type=bank_reply_document_file.content_type,
                     )
 
                     if ai_verification.get("status") == "date_variance":
@@ -4148,7 +4153,8 @@ async def record_bank_reply_api(
                         "lg_number": updated_instruction.lg_record.lg_number if updated_instruction.lg_record else None,
                         "serial_number": updated_instruction.serial_number,
                         "override_reason": override_reason or "User proceeded despite AI mismatch",
-                        "bank_reply_date": str(bank_reply_date)
+                        "bank_reply_date": str(bank_reply_date),
+                        "mismatches": (ai_verification or {}).get("mismatches") or [],
                     },
                     customer_id=end_user_context.customer_id,
                     lg_record_id=updated_instruction.lg_record.id if updated_instruction.lg_record else None,
