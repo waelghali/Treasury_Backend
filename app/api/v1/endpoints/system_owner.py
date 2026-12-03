@@ -74,6 +74,7 @@ from app.core.security import (
 )
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 
 
 from app.constants import (
@@ -4482,11 +4483,13 @@ async def reschedule_job(
     try:
         if trigger_type == "cron":
             new_trigger = CronTrigger(**new_trigger_data)
+        elif trigger_type == "interval":
+            new_trigger = IntervalTrigger(**new_trigger_data)
         elif trigger_type == "date":
             run_date_str = new_trigger_data.pop("run_date")
             new_trigger = DateTrigger(run_date=datetime.fromisoformat(run_date_str), **new_trigger_data)
         else:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid trigger type: {trigger_type}. Must be 'cron' or 'date'.")
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid trigger type: {trigger_type}. Must be 'cron', 'interval', or 'date'.")
         
         fastapi_app.state.scheduler.reschedule_job(job_id, trigger=new_trigger)
         return {"message": f"Job '{job_id}' rescheduled successfully."}
