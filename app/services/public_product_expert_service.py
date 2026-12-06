@@ -40,7 +40,14 @@ logger = logging.getLogger(__name__)
 PUBLIC_CHAT_LOG_DIR = os.path.join(os.getcwd(), "private_storage", "public_demo_chat_logs")
 PUBLIC_VOICE_STATE_FILENAME = "public_voice_state.json"
 PUBLIC_TELEMETRY_EXCLUSIONS_FILENAME = "public_telemetry_exclusions.json"
+PUBLIC_LEADS_FILENAME = "public_leads.json"
 GEMINI_TTS_MODEL_NAME = os.getenv("GEMINI_TTS_MODEL_NAME", "gemini-2.5-flash-tts")
+
+CHAT_PROMISE_CODE = "CHAMPION_LAUNCH_PERK"
+CHAT_PROMISE_DESC = (
+    "Preferred Launch Discount + Done-For-You Concierge Setup + "
+    "Personal Loyalty & Referral Appreciation Perk (subject to company policy)"
+)
 
 # ==============================================================================
 # 1. VALIDATED SHOWCASE DEEP-LINK REGISTRY (100% SYNCED WITH showcaseCatalog.js)
@@ -772,6 +779,7 @@ class PublicDemoChatLogger:
         self._gcs_manifest_ts: float = 0.0
         self._hydrated_files: set = set()
         self._excluded_visitors: Optional[set] = None
+        self._leads_cache: Optional[List[Dict[str, Any]]] = None
         self._pending_event_dates: set = set()
         self._event_sync_scheduled: bool = False
         self._ensure_dir()
@@ -853,6 +861,278 @@ class PublicDemoChatLogger:
         except Exception:
             pass
 
+    def _get_leads_unlocked(self) -> List[Dict[str, Any]]:
+        """Loads persisted public leads & promise records, hydrating from GCS once if needed."""
+        if self._leads_cache is not None:
+            return self._leads_cache
+
+        self._ensure_dir()
+        local_path = os.path.join(PUBLIC_CHAT_LOG_DIR, PUBLIC_LEADS_FILENAME)
+        self._hydrate_local_file_from_gcs_if_missing(PUBLIC_LEADS_FILENAME, local_path)
+
+        loaded: List[Dict[str, Any]] = []
+        if os.path.exists(local_path):
+            try:
+                with open(local_path, "r", encoding="utf-8") as rf:
+                    data = json.load(rf)
+                raw_leads = data.get("leads") if isinstance(data, dict) else []
+                if isinstance(raw_leads, list):
+                    loaded = [item for item in raw_leads if isinstance(item, dict)][:1000]
+            except Exception as exc:
+                logger.debug(f"Could not read public leads file: {exc}")
+
+        self._leads_cache = loaded
+        return self._leads_cache
+
+    def _persist_leads_unlocked(self, leads: List[Dict[str, Any]]) -> None:
+        trimmed = leads[:1000]
+        self._leads_cache = trimmed
+        body = json.dumps(
+            {
+                "leads": trimmed,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            },
+            ensure_ascii=False,
+        )
+        local_path = os.path.join(PUBLIC_CHAT_LOG_DIR, PUBLIC_LEADS_FILENAME)
+        try:
+            self._ensure_dir()
+            with open(local_path, "w", encoding="utf-8") as wf:
+                wf.write(body)
+        except Exception as exc:
+            logger.debug(f"Could not write local public leads file: {exc}")
+
+        def _sync_leads():
+            try:
+                bucket = self._get_gcs_bucket()
+                if bucket is None:
+                    return
+                blob = bucket.blob(f"public_demo_chat_logs/{PUBLIC_LEADS_FILENAME}")
+                blob.upload_from_string(body, content_type="application/json", timeout=5)
+                if self._gcs_remote_files is not None:
+                    self._gcs_remote_files.add(PUBLIC_LEADS_FILENAME)
+            except Exception as exc:
+                logger.debug(f"GCS sync skipped for public leads: {exc}")
+
+        try:
+            t = threading.Thread(target=_sync_leads, daemon=True)
+            t.start()
+        except Exception:
+            pass
+
+    def upsert_public_lead(
+        self,
+        *,
+        lead_type: str,
+        source: str,
+        visitor_id: str = "",
+        session_id: str = "",
+        name: str = "",
+        company: str = "",
+        email: str = "",
+        phone: str = "",
+        preferred_time: str = "",
+        topic: str = "",
+        notes: str = "",
+        promise_code: str = "",
+        offered_incentive: str = "",
+        lang: str = "en",
+        country: str = "",
+        device_type: str = "desktop",
+        referrer_source: str = "Direct",
+        ip_hash: str = "",
+    ) -> Dict[str, Any]:
+        """Creates a new lead/promise record or updates a matching active partial_trial for the same visitor/email."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        clean_vid = (visitor_id or "").strip()[:64]
+        clean_sess = (session_id or "anon").strip()[:64]
+        hash_src = clean_vid or clean_sess or ip_hash or now_iso
+        short_hash = hashlib.sha1(hash_src.encode("utf-8")).hexdigest()[:4].upper()
+        clean_type = (lead_type or "book_meeting").strip().lower()[:40]
+        clean_email = (email or "").strip().lower()[:160]
+
+        with self._lock:
+            leads = list(self._get_leads_unlocked())
+
+            # Merge if updating an existing partial_trial for the same visitor or email
+            existing_idx = -1
+            if clean_type in ("partial_trial", "chat_trial", "converted_trial") and (clean_vid or clean_email):
+                for idx, item in enumerate(leads):
+                    if item.get("lead_type") in ("partial_trial", "chat_trial") and item.get("status") in ("new", "contacted"):
+                        same_vid = clean_vid and item.get("visitor_id") == clean_vid
+                        same_email = clean_email and (item.get("email") or "").lower() == clean_email
+                        if same_vid or same_email:
+                            existing_idx = idx
+                            break
+
+            if existing_idx >= 0:
+                existing = dict(leads[existing_idx])
+                existing["updated_at"] = now_iso
+                existing["lead_type"] = clean_type
+                if clean_type == "converted_trial":
+                    existing["status"] = "converted"
+                if source:
+                    existing["source"] = source[:40]
+                if clean_sess and clean_sess != "anon":
+                    existing["session_id"] = clean_sess
+                if name:
+                    existing["name"] = name.strip()[:120]
+                if company:
+                    existing["company"] = company.strip()[:160]
+                if clean_email:
+                    existing["email"] = clean_email
+                if phone:
+                    existing["phone"] = phone.strip()[:60]
+                if preferred_time:
+                    existing["preferred_time"] = preferred_time.strip()[:120]
+                if topic:
+                    existing["topic"] = topic.strip()[:120]
+                if notes:
+                    existing["notes"] = notes.strip()[:500]
+                if promise_code:
+                    existing["promise_code"] = promise_code.strip()[:64]
+                if offered_incentive:
+                    existing["offered_incentive"] = offered_incentive.strip()[:280]
+                leads[existing_idx] = existing
+                self._persist_leads_unlocked(leads)
+                return existing
+
+            rand_part = hashlib.sha1(f"{now_iso}:{hash_src}:{len(leads)}".encode("utf-8")).hexdigest()[:6]
+            record: Dict[str, Any] = {
+                "id": f"lead_{int(time.time())}_{rand_part}",
+                "visitor_id": clean_vid,
+                "session_id": clean_sess,
+                "short_id": f"#{short_hash}",
+                "lead_type": clean_type,
+                "source": (source or "landing_form").strip()[:40],
+                "name": (name or "").strip()[:120],
+                "company": (company or "").strip()[:160],
+                "email": clean_email,
+                "phone": (phone or "").strip()[:60],
+                "preferred_time": (preferred_time or "").strip()[:120],
+                "topic": (topic or "").strip()[:120],
+                "notes": (notes or "").strip()[:500],
+                "promise_code": (promise_code or "").strip()[:64],
+                "offered_incentive": (offered_incentive or "").strip()[:280],
+                "status": "new",
+                "admin_notes": "",
+                "lang": "ar" if str(lang or "").lower().startswith("ar") else "en",
+                "country": (country or "").strip().upper()[:12],
+                "device_type": (device_type or "desktop").strip().lower()[:20],
+                "referrer_source": (referrer_source or "Direct").strip()[:80],
+                "created_at": now_iso,
+                "updated_at": now_iso,
+            }
+            leads.insert(0, record)
+            self._persist_leads_unlocked(leads)
+            return record
+
+    def list_public_leads(self, limit: int = 200, excluded_vids: Optional[set] = None) -> List[Dict[str, Any]]:
+        excl = excluded_vids if excluded_vids is not None else self._get_excluded_visitors()
+        with self._lock:
+            leads = list(self._get_leads_unlocked())
+        filtered = [
+            item for item in leads
+            if not (item.get("visitor_id") and item.get("visitor_id") in excl)
+        ]
+        filtered.sort(key=lambda x: x.get("updated_at") or x.get("created_at") or "", reverse=True)
+        return filtered[:limit]
+
+    def update_public_lead_status(
+        self,
+        lead_id: str,
+        status_val: str,
+        admin_notes: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        clean_status = (status_val or "").strip().lower()
+        if clean_status not in ("new", "contacted", "converted", "archived"):
+            return None
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            leads = list(self._get_leads_unlocked())
+            for idx, item in enumerate(leads):
+                if item.get("id") == lead_id:
+                    updated = dict(item)
+                    updated["status"] = clean_status
+                    if admin_notes is not None:
+                        updated["admin_notes"] = admin_notes.strip()[:500]
+                    updated["updated_at"] = now_iso
+                    leads[idx] = updated
+                    self._persist_leads_unlocked(leads)
+                    return updated
+        return None
+
+    def get_visitor_return_status(self, visitor_id: str, current_session_id: str = "") -> Dict[str, Any]:
+        """
+        Lightweight check for returning non-converted visitors so the Welcome-Back Bar
+        only appears if they explored key pages in a previous session without converting.
+        """
+        clean_vid = (visitor_id or "").strip()[:64]
+        clean_sess = (current_session_id or "").strip()[:64]
+        if not clean_vid or clean_vid in ("anon", "ssr-anon", "ssr-vis", "unknown"):
+            return {"is_returning_high_intent": False, "previous_pages": [], "has_partial_trial": False}
+
+        if clean_vid in self._get_excluded_visitors():
+            return {"is_returning_high_intent": False, "previous_pages": [], "has_partial_trial": False}
+
+        has_partial_trial = False
+        with self._lock:
+            leads = list(self._get_leads_unlocked())
+        for ld in leads:
+            if ld.get("visitor_id") == clean_vid:
+                ltype = ld.get("lead_type")
+                lstatus = ld.get("status")
+                if ltype in ("book_meeting", "callback_request", "converted_trial") or lstatus == "converted":
+                    return {"is_returning_high_intent": False, "previous_pages": [], "has_partial_trial": False}
+                if ltype == "partial_trial":
+                    has_partial_trial = True
+
+        now_utc = datetime.now(timezone.utc)
+        previous_pages: List[str] = []
+        saw_other_session = False
+        for i in range(14):
+            d_str = (now_utc - timedelta(days=i)).strftime("%Y-%m-%d")
+            ev_fname = f"public_events_{d_str}.jsonl"
+            ev_path = os.path.join(PUBLIC_CHAT_LOG_DIR, ev_fname)
+            if not os.path.exists(ev_path):
+                continue
+            try:
+                with open(ev_path, "r", encoding="utf-8") as ef:
+                    for raw_line in ef:
+                        if clean_vid not in raw_line:
+                            continue
+                        try:
+                            ev = json.loads(raw_line)
+                        except Exception:
+                            continue
+                        if ev.get("visitor_id") != clean_vid:
+                            continue
+                        sess = str(ev.get("session_id") or "")
+                        if clean_sess and sess and sess != clean_sess:
+                            saw_other_session = True
+                        etype = str(ev.get("event_type") or "")
+                        meta = ev.get("metadata") if isinstance(ev.get("metadata"), dict) else {}
+                        if etype == "cta_click" and meta.get("target") in (
+                            "free_trial_submit",
+                            "book_meeting_submit",
+                            "callback_submit",
+                        ):
+                            return {"is_returning_high_intent": False, "previous_pages": [], "has_partial_trial": False}
+                        if etype == "page_view":
+                            pg = str(ev.get("page") or "")
+                            if pg in ("demo", "know_more", "free_trial") and pg not in previous_pages:
+                                previous_pages.append(pg)
+            except Exception:
+                continue
+
+        is_returning = (saw_other_session and len(previous_pages) > 0) or has_partial_trial
+        return {
+            "is_returning_high_intent": bool(is_returning),
+            "previous_pages": previous_pages,
+            "has_partial_trial": has_partial_trial,
+        }
+
     def register_excluded_visitor(self, visitor_id: str) -> bool:
         clean_vid = (visitor_id or "").strip()[:64]
         if not clean_vid or clean_vid in ("anon", "ssr-anon", "ssr-vis", "unknown"):
@@ -885,17 +1165,20 @@ class PublicDemoChatLogger:
         if not is_production_public_telemetry_env():
             return None
 
+
         import socket
         try:
             socket.gethostbyname("oauth2.googleapis.com")
         except Exception:
             return None
 
+
         from google.cloud import storage
 
         bucket_name = os.getenv("GCS_BUCKET_NAME", "")
         if not bucket_name:
             return None
+
 
         credentials_path = os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "").strip("'\"")
         if credentials_path and os.path.exists(credentials_path):
@@ -1822,6 +2105,57 @@ class PublicDemoChatLogger:
             reverse=True,
         )[:session_limit]
 
+        # Compute "Needs a Push" (hot anonymous non-converted visitors)
+        hot_dropoffs: List[Dict[str, Any]] = []
+        for j in finalized_journeys:
+            convs = set(j.get("conversions") or [])
+            if "free_trial_submit" in convs or "book_meeting_submit" in convs:
+                continue
+
+            pages = set(j.get("pages_visited") or [])
+            score = 0
+            reasons: List[str] = []
+
+            if "free_trial" in pages:
+                score += 35
+                reasons.append("Visited Free Trial without submitting")
+            if "demo" in pages:
+                score += 25
+                reasons.append("Explored Interactive Demo")
+            if "know_more" in pages:
+                score += 15
+                reasons.append("Read Platform Overview")
+            if "free_trial_click" in convs or "book_meeting_click" in convs:
+                score += 15
+                reasons.append("Clicked CTA without finishing")
+            if j.get("opened_chat") or (j.get("chat_count") or 0) > 0:
+                cnt = int(j.get("chat_count") or 0)
+                score += 15
+                reasons.append(f"Asked {cnt} AI chat question{'s' if cnt != 1 else ''}" if cnt > 0 else "Opened AI chat")
+            if (j.get("stories_played") or []) or (j.get("tours_opened") or []):
+                score += 15
+                reasons.append("Interacted with stories/workflows")
+            if (j.get("session_count") or 1) > 1:
+                scnt = int(j.get("session_count") or 1)
+                score += min(20, (scnt - 1) * 10)
+                reasons.append(f"Returning visitor ({scnt} sessions)")
+
+            if score >= 35:
+                hot_dropoffs.append({
+                    **j,
+                    "intent_score": min(100, score),
+                    "push_reasons": reasons,
+                })
+
+        hot_dropoffs.sort(
+            key=lambda h: (h.get("intent_score") or 0, h.get("last_seen") or ""),
+            reverse=True,
+        )
+        hot_dropoffs = hot_dropoffs[:60]
+
+        public_leads = self.list_public_leads(limit=200, excluded_vids=excluded_vids)
+        new_leads_count = sum(1 for ld in public_leads if ld.get("status") == "new")
+
         module_interest = sorted(
             [
                 {
@@ -1897,6 +2231,9 @@ class PublicDemoChatLogger:
                 "brochure_downloads": brochure_downloads,
                 "bot_events_filtered": bot_events_filtered,
                 "excluded_internal_visitors": len(excluded_vids),
+                "total_leads": len(public_leads),
+                "new_leads_count": new_leads_count,
+                "hot_dropoffs_count": len(hot_dropoffs),
             },
             "daily_series": [
                 {
@@ -1944,6 +2281,8 @@ class PublicDemoChatLogger:
                 reverse=True,
             )[:12],
             "recent_sessions": sorted_sessions,
+            "hot_dropoffs": hot_dropoffs,
+            "leads": public_leads,
             "chat_logs": chat_logs_newest_first,
             "voice_control": public_voice_control.get_admin_status(),
         }
@@ -2490,7 +2829,8 @@ STRICT FACTUAL & EXECUTIVE COMMUNICATION RULES (NON-NEGOTIABLE):
 3. **Critical Accuracy Guardrails**:
    - **LG Custody vs LG Issuance**: Custody = inbound guarantees received from suppliers, contractors, OR customers/partners (new LG entry & protective extensions execute directly; Release/Decrease/Amend/Liquidation require Maker-Checker; automated reminders & escalations). Issuance = outbound guarantees issued via banks (customizable intake form, sequential + parallel-group approval matrix, `0–100` facility scoring shifting SLA weight to 50% on urgent requests, auto-filled bank PDF forms, and **Bank LG Position report** reconciliation—never call Issuance reconciliation "bank statement reconciliation" and never promise "freeing trapped cash").
    - **Quotations**: `FX_SPOT` (up to 4 pairs) and `TBILL` (Actual/365 Price per 100 Par + TVM). Quotes remain strictly AES-256 sealed until `00:00` (never mention unused blind live ranking); FX ranking benchmarks against **both live market mid and Central Bank (CBE) official fixings**; each accepted leg awards its #1 Execution bank.
-   - **Commercials**: NEVER quote numerical prices. Explain modular single-module vs. full-suite licensing + Free Trial / Pilot availability, and set `"show_commercial_cta": true` on pricing, pilot, or custom-feature questions.
+   - **Commercials & Consultative Discovery**: NEVER quote numerical prices. Explain modular single-module vs. full-suite licensing + Free Trial / Pilot availability, and set `"show_commercial_cta": true` on pricing, pilot, or custom-feature questions. If a visitor seems unsure, hesitant, or asks what happens next, warmly ask what they are looking for or what might be holding them back, and naturally offer in prose: (a) a quick **callback** at a time that suits them, (b) a **15-minute live walkthrough / demo**, or (c) starting their **Free Trial** right here—mentioning that moving forward includes a **Preferred Launch Discount + Done-For-You Concierge Setup** for their company, plus a **personal Loyalty & Referral Appreciation perk** for them as the champion (always aligned with their company's policies).
+   - **Conversational Action Capture**: If the visitor agrees or shares contact details in their own words (for a callback, demo/meeting, or trial), extract them into `"lead_capture"`. Ask naturally in `"answer"` for any missing essential detail (for `callback_request`: phone/WhatsApp + best time to call; for `book_meeting`: name + work email or phone + preferred time; for `chat_trial`: work email + company name). Only set `"ready_to_submit": true` once they have provided at least an email or phone number AND confirmed/asked to proceed.
 4. **Concise Scannable Executive Style**: Keep `"answer"` focused (70 to 155 words max). Start directly with the clear answer (`Yes—...`, `In Grow, ...`, or `Today, Grow supports X while Y is...`). Use clean business terminology (e.g., **Corporate Admin**, **End User**, **Internal Portfolio Owner**, **Approved Queue**) rather than internal database/code identifiers (`corporate_admin`, `InternalOwnerContact`, `APPROVED_INTERNAL`). Use short bullets or **bold** key terms where helpful, and do NOT output raw URLs in `"answer"`.
 
 {CORE_PLATFORM_TRUTH}
@@ -2509,7 +2849,18 @@ Return ONLY valid JSON matching this exact schema:
     {{ "type": "tour" | "story" | "foundation", "id": "exact_valid_id_from_catalog", "step": 1 }}
   ],
   "follow_ups": ["short natural follow-up question 1", "short natural follow-up question 2"],
-  "show_commercial_cta": false
+  "show_commercial_cta": false,
+  "lead_capture": {{
+    "intent": "none" | "callback_request" | "book_meeting" | "chat_trial",
+    "ready_to_submit": false,
+    "name": "",
+    "company": "",
+    "email": "",
+    "phone": "",
+    "preferred_time": "",
+    "notes": "",
+    "offered_perk": false
+  }}
 }}"""
 
 _STATIC_VOICE_EXPERT_SYSTEM_INSTRUCTION = f"""You are the **Grow AI Product Expert** listening to a visitor's spoken voice question on Grow's public website and interactive demo showcase.
@@ -2521,6 +2872,7 @@ VOICE LISTENING & RESPONSE RULES:
    - If Arabic (`"ar"`): Respond in natural, executive Modern Standard Arabic. Always write `Grow` in Latin letters (`Grow`—NEVER `جرو`) and write `أذون الخزانة` for T-Bills. In `"spoken_summary"`, include clear Arabic vowelization/diacritics (`تشكيل`) on key endings (`ة` vs `ه`) so text-to-speech reads it with studio precision.
    - If English (`"en"`): Respond in crisp, authoritative executive B2B SaaS English.
 4. Rely EXCLUSIVELY on `CORE_PLATFORM_TRUTH` and `VERIFIED_DOMAIN_PACKS` below—100% factual accuracy, zero invented features or prices, constructive honesty on unsupported items, clean business terms (`Corporate Admin`, `End User`) instead of raw database identifiers. Keep `"answer"` 70–150 words.
+5. **Conversational Discovery & Actions**: If the visitor sounds unsure or asks about pricing, pilot, or next steps, warmly ask what they are looking for or what's holding them back, and naturally offer a **callback** (phone + best time), a **15-min walkthrough**, or starting a **Free Trial**—mentioning our **Preferred Launch Discount + Done-For-You Concierge Setup + personal Loyalty & Referral Appreciation perk (subject to company policy)**. If they share contact details in voice, capture them in `"lead_capture"` and set `"ready_to_submit": true` once email or phone is provided and they want to proceed.
 
 {CORE_PLATFORM_TRUTH}
 
@@ -2540,13 +2892,77 @@ Return ONLY valid JSON matching this exact schema:
     {{ "type": "tour" | "story" | "foundation", "id": "exact_valid_id_from_catalog", "step": 1 }}
   ],
   "follow_ups": ["short natural follow-up question 1", "short natural follow-up question 2"],
-  "show_commercial_cta": false
+  "show_commercial_cta": false,
+  "lead_capture": {{
+    "intent": "none" | "callback_request" | "book_meeting" | "chat_trial",
+    "ready_to_submit": false,
+    "name": "",
+    "company": "",
+    "email": "",
+    "phone": "",
+    "preferred_time": "",
+    "notes": "",
+    "offered_perk": false
+  }}
 }}"""
+
+def _maybe_record_chat_lead(
+    *,
+    parsed: Optional[Dict[str, Any]],
+    source: str,
+    visitor_id: str,
+    session_id: str,
+    lang: str,
+    ip_hash: str,
+    is_internal: bool,
+) -> Dict[str, Any]:
+    """Records a conversational lead from chat/voice JSON output when ready_to_submit is true."""
+    if is_internal or not isinstance(parsed, dict):
+        return {"lead_recorded": False, "lead_type": None, "lead_id": None}
+
+    lc = parsed.get("lead_capture")
+    if not isinstance(lc, dict) or not bool(lc.get("ready_to_submit")):
+        return {"lead_recorded": False, "lead_type": None, "lead_id": None}
+
+    intent = str(lc.get("intent") or "").strip().lower()
+    if intent not in ("callback_request", "book_meeting", "chat_trial"):
+        return {"lead_recorded": False, "lead_type": None, "lead_id": None}
+
+    email = str(lc.get("email") or "").strip()
+    phone = str(lc.get("phone") or "").strip()
+    if not email and not phone:
+        return {"lead_recorded": False, "lead_type": None, "lead_id": None}
+
+    offered_perk = bool(lc.get("offered_perk")) or bool(parsed.get("show_commercial_cta"))
+    record = public_demo_chat_logger.upsert_public_lead(
+        lead_type=intent,
+        source=source,
+        visitor_id=visitor_id,
+        session_id=session_id,
+        name=str(lc.get("name") or "").strip(),
+        company=str(lc.get("company") or "").strip(),
+        email=email,
+        phone=phone,
+        preferred_time=str(lc.get("preferred_time") or "").strip(),
+        topic=str(parsed.get("topic") or intent).strip(),
+        notes=str(lc.get("notes") or "").strip(),
+        promise_code=CHAT_PROMISE_CODE if offered_perk else "",
+        offered_incentive=CHAT_PROMISE_DESC if offered_perk else "",
+        lang=lang,
+        ip_hash=ip_hash,
+    )
+    return {
+        "lead_recorded": True,
+        "lead_type": intent,
+        "lead_id": record.get("id"),
+    }
+
 
 def _extract_json_object(raw_text: str) -> Optional[Dict[str, Any]]:
     """Robustly parses JSON object from Gemini response text."""
     if not raw_text:
         return None
+
     cleaned = raw_text.strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
@@ -2563,6 +2979,7 @@ def _extract_json_object(raw_text: str) -> Optional[Dict[str, Any]]:
                 return parsed if isinstance(parsed, dict) else None
             except Exception:
                 return None
+
     return None
 
 
@@ -2708,6 +3125,15 @@ async def ask_public_product_expert(
                     answer_str = parsed["answer"].strip()
                     spoken_raw = str(parsed.get("spoken_summary") or "").strip()
                     spoken_clean = _clean_text_for_speech(spoken_raw or answer_str, max_chars=280)
+                    lead_res = _maybe_record_chat_lead(
+                        parsed=parsed,
+                        source="chat",
+                        visitor_id=visitor_id,
+                        session_id=session_id,
+                        lang=lang,
+                        ip_hash=ip_hash,
+                        is_internal=is_internal,
+                    )
                     result_payload = {
                         "answer": answer_str,
                         "spoken_summary": spoken_clean,
@@ -2716,6 +3142,9 @@ async def ask_public_product_expert(
                         "actions": hydrated_actions,
                         "follow_ups": follow_ups,
                         "show_commercial_cta": bool(parsed.get("show_commercial_cta", False)),
+                        "lead_recorded": lead_res["lead_recorded"],
+                        "lead_type": lead_res["lead_type"],
+                        "lead_id": lead_res["lead_id"],
                     }
             except Exception as exc:
                 logger.warning(f"[PublicProductExpert] Gemini call failed, using curated KB fallback: {exc}")
@@ -2933,6 +3362,16 @@ async def ask_public_product_expert_voice(
 
     public_voice_control.record_usage(increment_qa=True, is_voice_input=True, tts_chars=0)
 
+    lead_res = _maybe_record_chat_lead(
+        parsed=parsed,
+        source="voice_chat",
+        visitor_id=visitor_id,
+        session_id=session_id,
+        lang=out_lang,
+        ip_hash=ip_hash,
+        is_internal=is_internal,
+    )
+
     latency_ms = (time.perf_counter() - t0) * 1000.0
     public_demo_chat_logger.log_exchange(
         session_id=session_id,
@@ -2960,6 +3399,9 @@ async def ask_public_product_expert_voice(
         "actions": hydrated_actions,
         "follow_ups": follow_ups,
         "show_commercial_cta": show_cta,
+        "lead_recorded": lead_res["lead_recorded"],
+        "lead_type": lead_res["lead_type"],
+        "lead_id": lead_res["lead_id"],
     }
 
 

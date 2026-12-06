@@ -153,12 +153,12 @@ async def register_free_trial(
     request: Request,
     db: Session = Depends(get_db),
     background_tasks: BackgroundTasks = None,
-    organization_name: str = Form(...),
-    organization_address: str = Form(...),
-    contact_admin_name: str = Form(...),
-    contact_phone: str = Form(...),
+    organization_name: Optional[str] = Form(""),
+    organization_address: Optional[str] = Form("Cairo, Egypt"),
+    contact_admin_name: Optional[str] = Form(""),
+    contact_phone: Optional[str] = Form(""),
     admin_email: str = Form(...),
-    entities_count: str = Form(...),
+    entities_count: Optional[str] = Form("Multiple"),
     requested_modules: str = Form("custody", description="Comma-separated list of requested modules"),
     commercial_register_document: Optional[UploadFile] = File(None),
     accepted_terms: str = Form(...),
@@ -175,10 +175,10 @@ async def register_free_trial(
         context="free_trial_registration",
         legitimate_values=[
             admin_email,
-            contact_admin_name,
-            organization_name,
-            organization_address,
-            contact_phone,
+            contact_admin_name or "",
+            organization_name or "",
+            organization_address or "",
+            contact_phone or "",
         ],
     )
 
@@ -207,6 +207,26 @@ async def register_free_trial(
 
     admin_domain = admin_email.rsplit("@", 1)[1].strip().lower()
     is_solo_email = is_personal_email_domain(admin_domain)
+    email_local = admin_email.split("@", 1)[0].strip()
+    domain_root = admin_domain.split(".", 1)[0].strip()
+
+    organization_name = (organization_name or "").strip()
+    if not organization_name:
+        if is_solo_email:
+            organization_name = f"Trial - {email_local}"[:120]
+        else:
+            organization_name = f"{domain_root.title()} Trial ({email_local})"[:120]
+    if len(organization_name) < 3:
+        organization_name = f"{organization_name} Trial"
+
+    contact_admin_name = (
+        (contact_admin_name or "").strip()
+        or email_local.replace(".", " ").replace("_", " ").title()[:100]
+        or "Trial Admin"
+    )
+    contact_phone = (contact_phone or "").strip() or "Not provided"
+    organization_address = (organization_address or "").strip() or "Cairo, Egypt"
+    entities_count = (entities_count or "").strip() or "Multiple"
 
     if is_solo_email:
         # Solo Mode (Personal Email): check exact email only; never match Customer.domains or block shared org names

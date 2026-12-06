@@ -169,6 +169,9 @@ class PublicChatResponse(BaseModel):
     actions: List[PublicChatActionOut] = Field(default_factory=list)
     follow_ups: List[str] = Field(default_factory=list)
     show_commercial_cta: bool = False
+    lead_recorded: bool = False
+    lead_type: Optional[str] = None
+    lead_id: Optional[str] = None
 
 
 class PublicVoiceChatRequest(BaseModel):
@@ -538,4 +541,113 @@ def get_public_website_and_demo_analytics(
         days=days,
         chat_limit=chat_limit,
         session_limit=session_limit,
+    )
+
+
+class PublicLeadCreateRequest(BaseModel):
+    lead_type: str = Field(default="book_meeting")
+    source: Optional[str] = Field(default="landing_form")
+    visitor_id: Optional[str] = Field(default="")
+    session_id: Optional[str] = Field(default="anon")
+    name: Optional[str] = Field(default="")
+    company: Optional[str] = Field(default="")
+    email: Optional[str] = Field(default="")
+    phone: Optional[str] = Field(default="")
+    preferred_time: Optional[str] = Field(default="")
+    topic: Optional[str] = Field(default="")
+    notes: Optional[str] = Field(default="")
+    promise_code: Optional[str] = Field(default="")
+    offered_incentive: Optional[str] = Field(default="")
+    lang: Optional[str] = Field(default="en")
+    device_type: Optional[str] = Field(default="desktop")
+    referrer_source: Optional[str] = Field(default="Direct")
+    is_internal: Optional[bool] = Field(default=False)
+    website_url: Optional[str] = Field(default="")  # Honeypot
+
+
+@router.post("/leads")
+def create_public_lead(
+    payload: PublicLeadCreateRequest,
+    request: Request,
+) -> Dict[str, Any]:
+    """
+    Public endpoint to record demo bookings, callback requests, and partial/chat trial leads
+    with optional promise tracking (`promise_code` / `offered_incentive`).
+    """
+    if (payload.website_url or "").strip():
+        # Silent honeypot drop
+        return {"ok": True}
+
+    if payload.is_internal:
+        return {"ok": True}
+
+    client_ip = _extract_client_ip(request)
+    if is_production_public_telemetry_env() and (is_loopback_ip(client_ip) or _is_localhost_origin(request)):
+        return {"ok": True}
+
+    ip_hash = hash_client_ip(client_ip)
+    if not _allow_telemetry_write(ip_hash):
+        return {"ok": True}
+
+    country = _extract_country_header(request)
+    record = public_demo_chat_logger.upsert_public_lead(
+        lead_type=payload.lead_type or "book_meeting",
+        source=payload.source or "landing_form",
+        visitor_id=payload.visitor_id or "",
+        session_id=payload.session_id or "anon",
+        name=payload.name or "",
+        company=payload.company or "",
+        email=payload.email or "",
+        phone=payload.phone or "",
+        preferred_time=payload.preferred_time or "",
+        topic=payload.topic or "",
+        notes=payload.notes or "",
+        promise_code=payload.promise_code or "",
+        offered_incentive=payload.offered_incentive or "",
+        lang=payload.lang or "en",
+        country=country,
+        device_type=payload.device_type or "desktop",
+        referrer_source=payload.referrer_source or "Direct",
+        ip_hash=ip_hash,
+    )
+    return {"ok": True, "lead_id": record.get("id")}
+
+
+class AdminLeadStatusUpdateRequest(BaseModel):
+    status: str = Field(..., min_length=2)
+    admin_notes: Optional[str] = Field(default=None)
+
+
+@router.patch("/admin/leads/{lead_id}")
+def update_admin_public_lead_status(
+    lead_id: str,
+    payload: AdminLeadStatusUpdateRequest,
+    current_owner: TokenData = Depends(get_current_system_owner),
+) -> Dict[str, Any]:
+    """System-Owner-only endpoint to update a public lead's follow-up status (`new`, `contacted`, `converted`, `archived`)."""
+    updated = public_demo_chat_logger.update_public_lead_status(
+        lead_id=lead_id,
+        status_val=payload.status,
+        admin_notes=payload.admin_notes,
+    )
+    if not updated:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Lead not found or invalid status.",
+        )
+    return {"ok": True, "lead": updated}
+
+
+@router.get("/visitor-status")
+def get_public_visitor_status(
+    visitor_id: str = Query(default=""),
+    session_id: str = Query(default=""),
+) -> Dict[str, Any]:
+    """
+    Lightweight public check returning whether a returning `visitor_id`
+    explored key pages in a previous session without converting.
+    """
+    return public_demo_chat_logger.get_visitor_return_status(
+        visitor_id=visitor_id,
+        current_session_id=session_id,
     )
