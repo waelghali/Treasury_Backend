@@ -58,11 +58,16 @@ class CRUDRolePermission(CRUDBase):
 
     def create(self, db: Session, obj_in: RolePermissionCreate) -> RolePermission:
         db_obj = super().create(db, obj_in)
+        from app.core.security import invalidate_role_permissions_cache
+        invalidate_role_permissions_cache(getattr(db_obj, "role", None))
         return db_obj
 
     def delete(self, db: Session, db_obj: RolePermission):
+        role = getattr(db_obj, "role", None)
         db.delete(db_obj)
         db.flush()
+        from app.core.security import invalidate_role_permissions_cache
+        invalidate_role_permissions_cache(role)
         return {"message": "Role permission deleted"}
 
 # Removed local instantiations

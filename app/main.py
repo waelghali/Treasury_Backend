@@ -1175,7 +1175,7 @@ def configure_app_instance(fastapi_app: FastAPI):
                 record_shutdown_watchdog(shutdown_db)
         except Exception as sd_err:
             logger.warning(f"Shutdown watchdog logging skipped: {sd_err}")
-        scheduler.shutdown()
+        scheduler.shutdown(wait=False)
         logger.info("APScheduler shut down.")
 
     @fastapi_app.get("/")

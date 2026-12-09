@@ -1,5 +1,7 @@
 # app/core/security.py
 import os
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Dict, Any
 
@@ -27,6 +29,35 @@ if SECRET_KEY is None:
     raise ValueError("SECRET_KEY environment variable is not set.")
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="api/v2/login", auto_error=False)
+
+# Short-TTL in-memory cache for role -> permission names so get_current_user
+# does not hit the DB on every authenticated API request.
+_ROLE_PERM_CACHE: Dict[str, tuple[float, List[str]]] = {}
+_ROLE_PERM_CACHE_LOCK = threading.Lock()
+_ROLE_PERM_CACHE_TTL_SECONDS = 60.0
+
+
+def invalidate_role_permissions_cache(role: Optional[str] = None) -> None:
+    """Clears cached permissions for a specific role or all roles."""
+    with _ROLE_PERM_CACHE_LOCK:
+        if role is None:
+            _ROLE_PERM_CACHE.clear()
+        else:
+            _ROLE_PERM_CACHE.pop(role, None)
+
+
+def _get_cached_role_permissions(db: Session, role: str) -> List[str]:
+    now = time.monotonic()
+    with _ROLE_PERM_CACHE_LOCK:
+        entry = _ROLE_PERM_CACHE.get(role)
+        if entry is not None and (now - entry[0]) < _ROLE_PERM_CACHE_TTL_SECONDS:
+            return entry[1]
+
+    db_permissions = crud_role_permission.get_permissions_for_role(db, role)
+    permission_names = [p.name for p in db_permissions]
+    with _ROLE_PERM_CACHE_LOCK:
+        _ROLE_PERM_CACHE[role] = (time.monotonic(), permission_names)
+    return permission_names
 
 
 # --- Data Models ---
@@ -147,9 +178,8 @@ def get_current_user(
                 headers={"WWW-Authenticate": "Bearer"},
             )
 
-        # Load permissions from DB based on role (Ensures permissions are always up to date)
-        db_permissions = crud_role_permission.get_permissions_for_role(db, role)
-        permission_names = [p.name for p in db_permissions]
+        # Load permissions for role (short-TTL cache, invalidated on role-permission changes)
+        permission_names = _get_cached_role_permissions(db, role)
         
         # Handle Enum conversion safely
         sub_status = payload.get("subscription_status")

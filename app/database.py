@@ -30,13 +30,23 @@ def sqlalchemy_json_serializer(obj):
     raise TypeError(f"Object of type {obj.__class__.__name__} is not JSON serializable")
 
 # Create the SQLAlchemy engine with a custom JSON serializer
+_connect_args = {}
+if not DATABASE_URL.startswith("sqlite"):
+    _connect_args = {
+        "keepalives": 1,
+        "keepalives_idle": 30,
+        "keepalives_interval": 10,
+        "keepalives_count": 3,
+    }
+
 engine = create_engine(
     DATABASE_URL, 
     pool_pre_ping=True,
-    pool_size=int(os.getenv("DB_POOL_SIZE", "5")),
-    max_overflow=int(os.getenv("DB_MAX_OVERFLOW", "10")),
+    pool_size=int(os.getenv("DB_POOL_SIZE", "15")),
+    max_overflow=int(os.getenv("DB_MAX_OVERFLOW", "20")),
     pool_timeout=int(os.getenv("DB_POOL_TIMEOUT", "30")),
     pool_recycle=int(os.getenv("DB_POOL_RECYCLE", "1800")),
+    connect_args=_connect_args,
     # This now handles Decimals AND Dates for the audit log JSONB column
     json_serializer=lambda obj: json.dumps(obj, default=sqlalchemy_json_serializer),
     # PRIVACY: keep bound parameter values (LG numbers, amounts, emails...) out of
@@ -76,4 +86,4 @@ def get_db():
         raise
     finally:
         db.close()
-
+

@@ -57,6 +57,7 @@ _scheduler = None
 _session_factory = None
 _current_interval: int = IDLE_SWEEP_SECONDS
 _SESSION_FLAG = "quotation_timer_nudge_pending"
+_sweep_running: bool = False
 # Evaluations already run in this process: (stage, rfq_id). Prevents re-running
 # compute_rfq_standings every few seconds for an RFQ whose state does not change.
 _evaluated: Dict[Tuple[str, str], datetime] = {}
@@ -712,7 +713,7 @@ def _adjust_interval(target_interval: int) -> None:
 
 def nudge_quotation_timers() -> None:
     """Wakes the quotation timer sweeper immediately (thread-safe, coalesced)."""
-    if _scheduler is None:
+    if _scheduler is None or _sweep_running:
         return
     try:
         _scheduler.add_job(
@@ -763,14 +764,18 @@ def _sweep_in_thread() -> Tuple[Dict[str, int], int]:
 
 
 async def run_quotation_timer_sweep() -> None:
-    if _session_factory is None:
+    global _sweep_running
+    if _session_factory is None or _sweep_running:
         return
+    _sweep_running = True
     try:
         # compute_rfq_standings is synchronous (DB + optional market lookups): keep it off the event loop.
         stats, target_interval = await asyncio.to_thread(_sweep_in_thread)
         _adjust_interval(target_interval)
     except Exception:
         logger.exception("Timed quotation alerts sweep failed")
+    finally:
+        _sweep_running = False
 
 
 def init_quotation_timers(scheduler, session_factory) -> None:
