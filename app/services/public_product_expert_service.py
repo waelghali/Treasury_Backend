@@ -773,7 +773,9 @@ class PublicDemoChatLogger:
     """
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        # Must be RLock: lead methods hold self._lock while _get_leads_unlocked()
+        # can call _hydrate_local_file_from_gcs_if_missing(), which also acquires self._lock.
+        self._lock = threading.RLock()
         self._gcs_checked_at: Dict[str, float] = {}
         self._gcs_remote_files: Optional[set] = None
         self._gcs_manifest_ts: float = 0.0
@@ -2304,7 +2306,7 @@ class PublicVoiceControlManager:
     """
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._loaded = False
         self._state: Dict[str, Any] = {
             "voice_enabled": True,
