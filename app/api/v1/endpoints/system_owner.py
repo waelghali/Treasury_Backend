@@ -4469,30 +4469,42 @@ async def run_task_now(
 async def reschedule_job(
     job_id: str,
     new_trigger_data: dict = Body(..., example={"trigger_type": "cron", "hour": 3, "minute": 30}),
+    db: Session = Depends(get_db),
     current_user: Any = Depends(HasPermission("system_owner:reschedule_scheduler_job"))
 ):
     """
-    Reschedules a job with a new trigger.
+    Reschedules a job with a new trigger and persists the override to `scheduler_job_overrides`.
     Requires System Owner role with 'system_owner:reschedule_scheduler_job' permission.
     Example body for a cron trigger: {"trigger_type": "cron", "hour": 3, "minute": 30, "timezone": "Africa/Cairo"}
     Example body for a date trigger: {"trigger_type": "date", "run_date": "2025-08-08T10:00:00+02:00"}
     """
     from app.main import app as fastapi_app
-    trigger_type = new_trigger_data.pop("trigger_type")
-    
+    from app.core.scheduler_overrides import (
+        build_apscheduler_trigger,
+        save_scheduler_job_override,
+    )
+
+    trigger_config = dict(new_trigger_data)
+    trigger_type = trigger_config.pop("trigger_type", None)
+
     try:
-        if trigger_type == "cron":
-            new_trigger = CronTrigger(**new_trigger_data)
-        elif trigger_type == "interval":
-            new_trigger = IntervalTrigger(**new_trigger_data)
-        elif trigger_type == "date":
-            run_date_str = new_trigger_data.pop("run_date")
-            new_trigger = DateTrigger(run_date=datetime.fromisoformat(run_date_str), **new_trigger_data)
-        else:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid trigger type: {trigger_type}. Must be 'cron', 'interval', or 'date'.")
-        
+        try:
+            new_trigger = build_apscheduler_trigger(trigger_type, trigger_config)
+        except ValueError as val_err:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(val_err))
+
         fastapi_app.state.scheduler.reschedule_job(job_id, trigger=new_trigger)
+        if isinstance(db, Session):
+            save_scheduler_job_override(
+                db=db,
+                job_id=job_id,
+                trigger_type=trigger_type,
+                trigger_config=trigger_config,
+                user_id=getattr(current_user, "user_id", None),
+            )
         return {"message": f"Job '{job_id}' rescheduled successfully."}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to reschedule job '{job_id}': {e}", exc_info=True)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to reschedule job '{job_id}'. Error: {e}")

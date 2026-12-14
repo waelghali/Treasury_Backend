@@ -483,6 +483,13 @@ def configure_app_instance(fastapi_app: FastAPI):
                         paused_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                         paused_by_user_id INTEGER NULL
                     );""",
+                    """CREATE TABLE IF NOT EXISTS scheduler_job_overrides (
+                        job_id VARCHAR(128) PRIMARY KEY,
+                        trigger_type VARCHAR(32) NOT NULL,
+                        trigger_config_json JSONB NOT NULL,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        updated_by_user_id INTEGER NULL
+                    );""",
                     "SELECT setval(pg_get_serial_sequence('permissions', 'id'), COALESCE((SELECT MAX(id) FROM permissions), 1), true);",
                     "SELECT setval(pg_get_serial_sequence('role_permissions', 'id'), COALESCE((SELECT MAX(id) FROM role_permissions), 1), true);",
                     "INSERT INTO permissions (name, description) SELECT 'system_owner:pause_scheduler_job', 'Allows pausing scheduled background jobs.' WHERE NOT EXISTS (SELECT 1 FROM permissions WHERE name = 'system_owner:pause_scheduler_job');",
@@ -1108,22 +1115,6 @@ def configure_app_instance(fastapi_app: FastAPI):
         scheduler.start()
         logger.info("APScheduler started.")
 
-        try:
-            from sqlalchemy import text as _text
-            with SessionLocal() as pause_db:
-                paused_rows = pause_db.execute(
-                    _text("SELECT job_id FROM scheduler_paused_jobs")
-                ).fetchall()
-                restored_paused = 0
-                for (paused_job_id,) in paused_rows:
-                    if scheduler.get_job(paused_job_id):
-                        scheduler.pause_job(paused_job_id)
-                        restored_paused += 1
-                if restored_paused:
-                    logger.info(f"Restored paused state for {restored_paused} scheduled job(s).")
-        except Exception as pause_err:
-            logger.warning(f"Startup restore of paused scheduler jobs skipped: {pause_err}")
-
         # Web Push (Notifications Q3). Misconfigured VAPID keys raise here on
         # purpose (fail fast); missing keys just leave push disabled.
         from app.services.notifications.push_config import validate_on_startup
@@ -1134,6 +1125,14 @@ def configure_app_instance(fastapi_app: FastAPI):
         # Timed quotation alerts (Notifications Q4): closing soon / quotes ready / auto-resolved.
         from app.services.notifications.quotation_timers import init_quotation_timers
         init_quotation_timers(scheduler, SessionLocal)
+
+        # Restore persisted custom schedules and paused states after all static & system jobs exist
+        try:
+            from app.core.scheduler_overrides import restore_scheduler_overrides_and_pauses
+            with SessionLocal() as restore_db:
+                restore_scheduler_overrides_and_pauses(scheduler, restore_db)
+        except Exception as restore_err:
+            logger.warning(f"Startup restore of scheduler overrides/pauses skipped: {restore_err}")
 
         # Re-register dynamic 15-minute prior quotation reminders for active RFQs
         try:
