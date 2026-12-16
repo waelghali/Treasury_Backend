@@ -2358,6 +2358,9 @@ def compute_rfq_standings(rfq: QuotationRequest, db: Session, dispatch_emails: b
             connected = bool((live_summary and live_summary.get("connected")) or otp_verified or len(persisted_events) > 0)
             desk_proof_by_token[a.token] = {
                 "connected": connected,
+                "is_online": bool((live_summary or {}).get("is_online")),
+                "online_count": int((live_summary or {}).get("online_count") or 0),
+                "last_seen_at": (live_summary or {}).get("last_seen_at"),
                 "otp_requested": otp_requested,
                 "otp_verified": otp_verified,
                 "total_heartbeats": int((live_summary or {}).get("total_heartbeats") or 0),

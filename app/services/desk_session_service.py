@@ -676,8 +676,24 @@ class DeskSessionService:
 
             avg_desk_latency = int(round(sum(latencies) / len(latencies))) if latencies else None
 
+            now = datetime.now(timezone.utc)
+            cutoff = now - timedelta(seconds=HEARTBEAT_TIMEOUT_SECONDS)
+            active_trader_online = bool(
+                desk.active_trader_email and desk.last_heartbeat and desk.last_heartbeat >= cutoff
+            )
+            active_spectator_count = sum(
+                1
+                for spec in desk.spectators.values()
+                if spec.get("last_seen")
+                and spec["last_seen"] >= cutoff
+                and (not desk.active_trader_email or (spec.get("email") or "").strip().lower() != desk.active_trader_email)
+            )
+            online_count = (1 if active_trader_online else 0) + active_spectator_count
+
             return {
                 "connected": True,
+                "is_online": online_count > 0,
+                "online_count": online_count,
                 "total_heartbeats": desk.total_heartbeats,
                 "first_seen_at": desk.first_seen_at.isoformat() if desk.first_seen_at else None,
                 "last_seen_at": desk.last_seen_at.isoformat() if desk.last_seen_at else None,
