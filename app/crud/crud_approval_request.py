@@ -29,6 +29,7 @@ from app.constants import (
     ACTION_TYPE_LG_AMEND,
     ACTION_TYPE_LG_ACTIVATE_NON_OPERATIVE,
     ACTION_TYPE_LG_CANCEL_LAST_INSTRUCTION, # <-- ADD this new constant
+    ACTION_TYPE_LG_CORRECT_EVIDENCE,
     GlobalConfigKey,
     AUDIT_ACTION_TYPE_APPROVAL_REJECTED_SELF_APPROVAL,
     AUDIT_ACTION_TYPE_APPROVAL_INVALIDATED_LG_MISSING,
@@ -1048,6 +1049,34 @@ class CRUDApprovalRequest(CRUDBase):
                 
                 logger.debug(f"Approval Request {db_request.id}: crud_instances.crud_lg_cancellation.cancel_instruction call completed.")
 
+            elif db_request.entity_type == "LGRecord" and db_request.action_type == ACTION_TYPE_LG_CORRECT_EVIDENCE:
+                request_details = db_request.request_details or {}
+                instruction_id_to_correct = request_details.get("instruction_id")
+                if not instruction_id_to_correct:
+                    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Missing instruction_id in request_details for evidence correction.")
+
+                raw_deliv_dt = request_details.get("delivery_date")
+                parsed_deliv_dt = None
+                if raw_deliv_dt:
+                    try:
+                        parsed_deliv_dt = datetime.strptime(str(raw_deliv_dt)[:10], "%Y-%m-%d").date()
+                    except Exception:
+                        parsed_deliv_dt = None
+
+                corrected_inst = crud_instances.crud_lg_instruction.apply_evidence_correction(
+                    db,
+                    instruction_id=int(instruction_id_to_correct),
+                    correction_mode=request_details.get("correction_mode", "CLEAR_EVIDENCE"),
+                    source_doc_type=request_details.get("source_doc_type", "BANK_REPLY"),
+                    delivery_date=parsed_deliv_dt,
+                    reason=request_details.get("reason", "Corporate Admin approved evidence correction."),
+                    user_id=db_request.maker_user_id,
+                    customer_id=customer_id,
+                    approval_request_id=db_request.id,
+                )
+                db_request.related_instruction_id = corrected_inst.id
+                generated_instruction_id = corrected_inst.id
+
             elif db_request.entity_type == "IssuedLGRecord" and db_request.action_type == "ISSUANCE_CHANGE_REQUESTOR":
                 logger.debug(f"Approval Request {db_request.id}: Detected 'ISSUANCE_CHANGE_REQUESTOR' action. Calling execute_force_handover.")
                 
@@ -1372,20 +1401,24 @@ class CRUDApprovalRequest(CRUDBase):
         db_request: models.ApprovalRequest,
     ) -> None:
         """
-        When a cancellation approval request (LG_CANCEL_LAST_INSTRUCTION) is rejected,
-        withdrawn, or auto-rejected, clear `pending_cancellation_request_id` from the
-        target instruction's details so the user can retry if needed.
+        When a cancellation or evidence correction approval request is rejected,
+        withdrawn, or auto-rejected, clear its pending flag from the target instruction's details.
         """
-        if db_request.action_type != ACTION_TYPE_LG_CANCEL_LAST_INSTRUCTION:
+        if db_request.action_type not in (ACTION_TYPE_LG_CANCEL_LAST_INSTRUCTION, ACTION_TYPE_LG_CORRECT_EVIDENCE):
             return
+        flag_key = (
+            "pending_cancellation_request_id"
+            if db_request.action_type == ACTION_TYPE_LG_CANCEL_LAST_INSTRUCTION
+            else "pending_evidence_correction_request_id"
+        )
         req_details = db_request.request_details or {}
         inst_id = req_details.get("instruction_id")
         if not inst_id:
             return
         inst = db.query(models.LGInstruction).filter(models.LGInstruction.id == inst_id).first()
-        if inst and isinstance(inst.details, dict) and "pending_cancellation_request_id" in inst.details:
+        if inst and isinstance(inst.details, dict) and flag_key in inst.details:
             updated_details = dict(inst.details)
-            updated_details.pop("pending_cancellation_request_id", None)
+            updated_details.pop(flag_key, None)
             inst.details = updated_details
             flag_modified(inst, "details")
             db.add(inst)

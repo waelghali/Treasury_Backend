@@ -61,6 +61,7 @@ from app.schemas.all_schemas import (
     SystemNotificationOut,
     # New schema
     LGInstructionCancelRequest,
+    LGEvidenceCorrectionRequest,
     LGLifecycleHistoryReportItem,
 )
 from app.crud import crud_reports
@@ -122,6 +123,7 @@ from app.constants import (
     NOTIFICATION_PRINT_CONFIRMATION, # NEW: Import the constant for print confirmation email
     # New constant
     ACTION_TYPE_LG_CANCEL_LAST_INSTRUCTION,
+    ACTION_TYPE_LG_CORRECT_EVIDENCE,
     # New constants for audit log
     AUDIT_ACTION_TYPE_LG_INSTRUCTION_CANCELLATION_FAILED,
     UserRole,
@@ -3376,29 +3378,41 @@ def _collect_lg_document_hashes(db: Session, lg_record: Optional[models.LGRecord
                 })
 
     try:
-        upload_logs = db.query(models.AuditLog).filter(
-            models.AuditLog.lg_record_id == lg_record.id,
-            models.AuditLog.action_type == "DOCUMENT_UPLOADED",
+        active_docs = db.query(models.LGDocument).filter(
+            models.LGDocument.lg_record_id == lg_record.id,
+            models.LGDocument.is_deleted == False,
         ).all()
-        for log_row in upload_logs:
-            log_details = log_row.details or {}
-            h = log_details.get("file_sha256")
-            if h:
-                doc_type = log_details.get("document_type") or "LGDocument"
-                inst_id = log_details.get("lg_instruction_id")
-                matched_inst = inst_map.get(inst_id) if inst_id else None
-                key = (h, inst_id, doc_type)
-                if key not in seen:
-                    seen.add(key)
-                    hashes.append({
-                        "file_sha256": h,
-                        "document_type": doc_type,
-                        "document_type_label": doc_type.replace("_", " ").title(),
-                        "instruction_id": inst_id,
-                        "instruction_serial": getattr(matched_inst, "serial_number", None),
-                        "instruction_type": getattr(matched_inst, "instruction_type", None),
-                        "instruction_seq": getattr(matched_inst, "global_seq_per_lg", None) or inst_id,
-                    })
+        active_doc_map = {
+            d.id: d for d in active_docs
+            if d.document_type and not str(d.document_type).startswith("VOIDED_") and d.document_type != "REJECTED_BANK_REPLY"
+        }
+        if active_doc_map:
+            upload_logs = db.query(models.AuditLog).filter(
+                models.AuditLog.lg_record_id == lg_record.id,
+                models.AuditLog.action_type == "DOCUMENT_UPLOADED",
+                models.AuditLog.entity_type == "LGDocument",
+                models.AuditLog.entity_id.in_(list(active_doc_map.keys())),
+            ).all()
+            for log_row in upload_logs:
+                log_details = log_row.details or {}
+                h = log_details.get("file_sha256")
+                active_doc = active_doc_map.get(log_row.entity_id)
+                if h and active_doc:
+                    doc_type = active_doc.document_type or log_details.get("document_type") or "LGDocument"
+                    inst_id = active_doc.lg_instruction_id or log_details.get("lg_instruction_id")
+                    matched_inst = inst_map.get(inst_id) if inst_id else None
+                    key = (h, inst_id, doc_type)
+                    if key not in seen:
+                        seen.add(key)
+                        hashes.append({
+                            "file_sha256": h,
+                            "document_type": doc_type,
+                            "document_type_label": doc_type.replace("_", " ").title(),
+                            "instruction_id": inst_id,
+                            "instruction_serial": getattr(matched_inst, "serial_number", None),
+                            "instruction_type": getattr(matched_inst, "instruction_type", None),
+                            "instruction_seq": getattr(matched_inst, "global_seq_per_lg", None) or inst_id,
+                        })
     except Exception:
         pass
 
@@ -6709,6 +6723,150 @@ async def cancel_lg_instruction(
         except Exception as e:
             log_action(db, user_id=end_user_context.user_id, action_type=AUDIT_ACTION_TYPE_LG_INSTRUCTION_CANCELLATION_FAILED, entity_type="LGInstruction", entity_id=instruction_id, details={"reason": f"An unexpected error occurred during direct cancellation: {e}", "lg_record_id": lg_record_id}, customer_id=end_user_context.customer_id, lg_record_id=lg_record_id)
             raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"An unexpected error occurred during direct cancellation: {e}")
+
+
+@router.post(
+    "/lg-records/instructions/{instruction_id}/correct-evidence",
+    response_model=Dict[str, Any],
+    dependencies=[Depends(HasPermission("lg_instruction:update_status")), Depends(check_for_read_only_mode)],
+    summary="Request Corporate Admin approval to reclassify (BANK_REPLY -> DELIVERY_PROOF) or clear mistaken delivery/bank reply evidence."
+)
+async def correct_instruction_evidence_api(
+    instruction_id: int,
+    correction_in: LGEvidenceCorrectionRequest,
+    db: Session = Depends(get_db),
+    end_user_context: TokenData = Depends(get_current_end_user_context),
+):
+    db_instruction = db.query(models.LGInstruction).options(
+        selectinload(models.LGInstruction.lg_record)
+    ).filter(
+        models.LGInstruction.id == instruction_id,
+        models.LGInstruction.is_deleted == False
+    ).first()
+
+    if not db_instruction or not db_instruction.lg_record:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Instruction not found or not accessible.")
+
+    lg_record_id = db_instruction.lg_record_id
+    if not _get_accessible_lg_record(db, lg_record_id, end_user_context):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Instruction not found or not accessible.")
+
+    if db_instruction.status == "Canceled":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cannot correct evidence on a canceled instruction.")
+
+    source_doc_type = correction_in.source_doc_type
+    correction_mode = correction_in.correction_mode
+
+    if source_doc_type == "BANK_REPLY" and db_instruction.bank_reply_date is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No Bank Reply is currently recorded on this instruction.")
+    if source_doc_type == "DELIVERY_PROOF" and db_instruction.delivery_date is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No Delivery is currently recorded on this instruction.")
+    if correction_mode == "RECLASSIFY_TO_DELIVERY" and db_instruction.delivery_date is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Delivery is already recorded on this instruction. Clear existing delivery evidence first or clear the mistaken Bank Reply."
+        )
+
+    target_doc = db.query(models.LGDocument).filter(
+        models.LGDocument.lg_instruction_id == instruction_id,
+        models.LGDocument.document_type == source_doc_type,
+        models.LGDocument.is_deleted == False,
+    ).order_by(models.LGDocument.id.desc()).first()
+
+    customer = crud_customer.get_with_relations(db, end_user_context.customer_id)
+    if not customer or not customer.subscription_plan:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Customer or Subscription Plan not found.")
+
+    is_maker_checker_enabled = customer.subscription_plan.can_maker_checker
+
+    if is_maker_checker_enabled:
+        existing_pending = db.query(models.ApprovalRequest).filter(
+            models.ApprovalRequest.customer_id == end_user_context.customer_id,
+            models.ApprovalRequest.entity_type == "LGRecord",
+            models.ApprovalRequest.entity_id == lg_record_id,
+            models.ApprovalRequest.action_type == ACTION_TYPE_LG_CORRECT_EVIDENCE,
+            models.ApprovalRequest.status == ApprovalRequestStatusEnum.PENDING,
+        ).all()
+        for req in existing_pending:
+            if (req.request_details or {}).get("instruction_id") == instruction_id:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"An evidence correction request (#{req.id}) for instruction '{db_instruction.serial_number}' is already pending Corporate Admin approval."
+                )
+
+        lg_record_for_snapshot = crud_lg_record.get_lg_record_with_relations(db, lg_record_id, end_user_context.customer_id)
+        if not lg_record_for_snapshot:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Associated LG Record not found.")
+
+        lg_snapshot = crud_approval_request._get_lg_record_snapshot(lg_record_for_snapshot)
+
+        effective_deliv_date = correction_in.delivery_date
+        if correction_mode == "RECLASSIFY_TO_DELIVERY" and not effective_deliv_date:
+            if isinstance(db_instruction.bank_reply_date, datetime):
+                effective_deliv_date = db_instruction.bank_reply_date.date()
+            elif isinstance(db_instruction.bank_reply_date, date):
+                effective_deliv_date = db_instruction.bank_reply_date
+
+        approval_request_in = ApprovalRequestCreate(
+            entity_type="LGRecord",
+            entity_id=lg_record_id,
+            action_type=ACTION_TYPE_LG_CORRECT_EVIDENCE,
+            request_details={
+                "instruction_id": instruction_id,
+                "instruction_serial": db_instruction.serial_number,
+                "instruction_type": db_instruction.instruction_type,
+                "correction_mode": correction_mode,
+                "source_doc_type": source_doc_type,
+                "delivery_date": effective_deliv_date.isoformat() if effective_deliv_date else None,
+                "document_id": target_doc.id if target_doc else None,
+                "document_file_name": target_doc.file_name if target_doc else None,
+                "old_bank_reply_date": db_instruction.bank_reply_date.isoformat() if db_instruction.bank_reply_date else None,
+                "old_delivery_date": db_instruction.delivery_date.isoformat() if db_instruction.delivery_date else None,
+                "reason": correction_in.reason.strip(),
+            },
+            lg_record_snapshot=lg_snapshot,
+        )
+
+        db_approval_request = await crud_approval_request.create_approval_request(
+            db,
+            approval_request_in,
+            end_user_context.user_id,
+            end_user_context.customer_id,
+            lg_record=lg_record_for_snapshot,
+        )
+
+        inst_details = dict(db_instruction.details or {})
+        inst_details["pending_evidence_correction_request_id"] = db_approval_request.id
+        db_instruction.details = inst_details
+        flag_modified(db_instruction, "details")
+        db.add(db_instruction)
+        db.commit()
+        db.refresh(db_instruction)
+
+        return {
+            "message": f"Evidence correction request for instruction '{db_instruction.serial_number}' submitted for Corporate Admin approval.",
+            "approval_request_id": db_approval_request.id,
+            "status": db_approval_request.status.value,
+            "instruction": LGInstructionOut.model_validate(db_instruction),
+        }
+    else:
+        corrected_inst = crud_lg_instruction.apply_evidence_correction(
+            db,
+            instruction_id=instruction_id,
+            correction_mode=correction_mode,
+            source_doc_type=source_doc_type,
+            delivery_date=correction_in.delivery_date,
+            reason=correction_in.reason.strip(),
+            user_id=end_user_context.user_id,
+            customer_id=end_user_context.customer_id,
+        )
+        db.commit()
+        db.refresh(corrected_inst)
+        return {
+            "message": f"Evidence correction applied to instruction '{corrected_inst.serial_number}'.",
+            "status": "APPROVED",
+            "instruction": LGInstructionOut.model_validate(corrected_inst),
+        }
 
 # --- NEW REPORT ENDPOINT ---
 @router.get("/reports/lg-lifecycle-history", response_model=List[LGLifecycleHistoryReportItem])

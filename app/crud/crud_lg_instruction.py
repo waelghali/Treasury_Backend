@@ -1073,3 +1073,172 @@ class CRUDLGInstruction(CRUDBase):
         )
         logger.info(f"Successfully generated {generated_reminder_count} consolidated bank reminders for customer {customer_id}.")
         return consolidated_pdf_bytes, generated_reminder_count, generated_instruction_ids
+
+    def apply_evidence_correction(
+        self,
+        db: Session,
+        instruction_id: int,
+        correction_mode: str,
+        source_doc_type: str,
+        delivery_date: Optional[date],
+        reason: str,
+        user_id: int,
+        customer_id: int,
+        approval_request_id: Optional[int] = None,
+    ) -> models.LGInstruction:
+        """
+        Applies a Corporate Admin-approved evidence correction on an LGInstruction:
+        - RECLASSIFY_TO_DELIVERY: Moves BANK_REPLY -> DELIVERY_PROOF (DB, instruction details, and GCS path).
+        - CLEAR_EVIDENCE: Voids/clears the mistaken BANK_REPLY or DELIVERY_PROOF so the user can re-upload.
+        """
+        from sqlalchemy.orm.attributes import flag_modified
+        from app.crud.crud_lg_document import _generate_serial_based_document_filename
+        from app.core.storage_service import build_customer_blob_path, move_gcs_blob
+
+        db_instruction = db.query(self.model).options(
+            selectinload(models.LGInstruction.lg_record)
+        ).filter(
+            self.model.id == instruction_id,
+            self.model.is_deleted == False
+        ).first()
+
+        if not db_instruction or not db_instruction.lg_record or db_instruction.lg_record.customer_id != customer_id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="LG Instruction not found or not accessible.")
+        if db_instruction.status == "Canceled":
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cannot correct evidence on a canceled instruction.")
+
+        details = dict(db_instruction.details or {})
+        details.pop("pending_evidence_correction_request_id", None)
+
+        db_document = db.query(models.LGDocument).filter(
+            models.LGDocument.lg_instruction_id == instruction_id,
+            models.LGDocument.document_type == source_doc_type,
+            models.LGDocument.is_deleted == False,
+        ).order_by(models.LGDocument.id.desc()).first()
+
+        if correction_mode == "RECLASSIFY_TO_DELIVERY":
+            if source_doc_type != "BANK_REPLY":
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Only BANK_REPLY can be reclassified to DELIVERY_PROOF.")
+            if db_instruction.delivery_date is not None:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Instruction already has a recorded delivery date.")
+
+            orig_reply_date = db_instruction.bank_reply_date
+            if delivery_date:
+                target_delivery_dt = delivery_date
+            elif isinstance(orig_reply_date, datetime):
+                target_delivery_dt = orig_reply_date.date()
+            elif isinstance(orig_reply_date, date):
+                target_delivery_dt = orig_reply_date
+            else:
+                target_delivery_dt = date.today()
+
+            db_instruction.delivery_date = target_delivery_dt
+            db_instruction.sent_to_bank = True
+            db_instruction.bank_reply_date = None
+            db_instruction.bank_reply_details = None
+            db_instruction.status = "Instruction Delivered"
+
+            reply_ai = details.pop("bank_reply_ai_verification", None)
+            if isinstance(reply_ai, dict):
+                details["delivery_ai_verification"] = reply_ai
+            details.pop("bank_reply_override", None)
+            details.pop("bank_reply_letter_date", None)
+            details.pop("bank_terms_admin_approval", None)
+            details.pop("date_convention_alignment", None)
+            details["last_evidence_correction"] = {
+                "mode": "RECLASSIFY_TO_DELIVERY",
+                "from_type": "BANK_REPLY",
+                "to_type": "DELIVERY_PROOF",
+                "reason": reason,
+                "approval_request_id": approval_request_id,
+                "corrected_at": datetime.utcnow().isoformat(),
+            }
+
+            if db_document:
+                ext = db_document.file_name.split(".")[-1] if db_document.file_name and "." in db_document.file_name else "pdf"
+                new_filename = _generate_serial_based_document_filename(
+                    db_instruction.serial_number,
+                    "DELIVERY_PROOF",
+                    db_instruction.lg_record_id,
+                    ext,
+                )
+                db_document.document_type = "DELIVERY_PROOF"
+                if db_document.file_path and db_document.file_path.startswith("gs://"):
+                    dest_blob_path = build_customer_blob_path(
+                        customer_id,
+                        "lg_custody",
+                        f"lg_{db_instruction.lg_record_id}/delivery_proof/{new_filename}",
+                    )
+                    new_gcs_uri = move_gcs_blob(db_document.file_path, dest_blob_path)
+                    if new_gcs_uri:
+                        db_document.file_path = new_gcs_uri
+                        db_document.file_name = new_filename
+                db.add(db_document)
+
+            audit_action = "LG_EVIDENCE_RECLASSIFIED"
+
+        elif correction_mode == "CLEAR_EVIDENCE":
+            if source_doc_type == "BANK_REPLY":
+                db_instruction.bank_reply_date = None
+                db_instruction.bank_reply_details = None
+                db_instruction.status = "Instruction Delivered" if db_instruction.delivery_date else "Instruction Issued"
+                details.pop("bank_reply_ai_verification", None)
+                details.pop("bank_reply_override", None)
+                details.pop("bank_reply_letter_date", None)
+                details.pop("bank_terms_admin_approval", None)
+                details.pop("date_convention_alignment", None)
+            elif source_doc_type == "DELIVERY_PROOF":
+                db_instruction.delivery_date = None
+                if db_instruction.bank_reply_date is None:
+                    db_instruction.status = "Instruction Issued"
+                    db_instruction.sent_to_bank = False
+                details.pop("delivery_ai_verification", None)
+                details.pop("delivery_override", None)
+                details.pop("detected_stamp_date", None)
+            else:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Unsupported source_doc_type: {source_doc_type}")
+
+            details["last_evidence_correction"] = {
+                "mode": "CLEAR_EVIDENCE",
+                "from_type": source_doc_type,
+                "to_type": None,
+                "reason": reason,
+                "approval_request_id": approval_request_id,
+                "corrected_at": datetime.utcnow().isoformat(),
+            }
+
+            if db_document:
+                db_document.is_deleted = True
+                db_document.document_type = f"VOIDED_{source_doc_type}"
+                db.add(db_document)
+
+            audit_action = "LG_EVIDENCE_CLEARED"
+        else:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Unsupported correction_mode: {correction_mode}")
+
+        db_instruction.details = details
+        flag_modified(db_instruction, "details")
+        db.add(db_instruction)
+        db.flush()
+
+        log_action(
+            db,
+            user_id=user_id,
+            action_type=audit_action,
+            entity_type="LGInstruction",
+            entity_id=instruction_id,
+            details={
+                "lg_number": db_instruction.lg_record.lg_number,
+                "instruction_serial": db_instruction.serial_number,
+                "correction_mode": correction_mode,
+                "source_doc_type": source_doc_type,
+                "delivery_date": db_instruction.delivery_date.isoformat() if isinstance(db_instruction.delivery_date, date) else (db_instruction.delivery_date.date().isoformat() if db_instruction.delivery_date else None),
+                "document_id": db_document.id if db_document else None,
+                "approval_request_id": approval_request_id,
+                "reason": reason,
+            },
+            customer_id=customer_id,
+            lg_record_id=db_instruction.lg_record_id,
+        )
+        db.refresh(db_instruction)
+        return db_instruction

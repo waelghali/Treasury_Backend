@@ -1068,6 +1068,38 @@ class LGInstructionCancelRequest(BaseModel):
             raise ValueError("Declaration must be confirmed to proceed with cancellation.")
         return self
 
+
+class LGEvidenceCorrectionRequest(BaseModel):
+    correction_mode: str = Field(
+        ...,
+        description="Either 'RECLASSIFY_TO_DELIVERY' (move BANK_REPLY -> DELIVERY_PROOF) or 'CLEAR_EVIDENCE' (void/clear mistaken BANK_REPLY or DELIVERY_PROOF)."
+    )
+    source_doc_type: str = Field(
+        default="BANK_REPLY",
+        description="The evidence slot being corrected: 'BANK_REPLY' or 'DELIVERY_PROOF'."
+    )
+    delivery_date: Optional[date] = Field(
+        default=None,
+        description="Target delivery date when reclassifying BANK_REPLY to DELIVERY_PROOF."
+    )
+    reason: str = Field(
+        ...,
+        min_length=3,
+        description="Explanation for the evidence correction request."
+    )
+
+    @model_validator(mode='after')
+    def validate_correction(self) -> 'LGEvidenceCorrectionRequest':
+        if self.correction_mode not in ("RECLASSIFY_TO_DELIVERY", "CLEAR_EVIDENCE"):
+            raise ValueError("correction_mode must be 'RECLASSIFY_TO_DELIVERY' or 'CLEAR_EVIDENCE'.")
+        if self.source_doc_type not in ("BANK_REPLY", "DELIVERY_PROOF"):
+            raise ValueError("source_doc_type must be 'BANK_REPLY' or 'DELIVERY_PROOF'.")
+        if self.correction_mode == "RECLASSIFY_TO_DELIVERY" and self.source_doc_type != "BANK_REPLY":
+            raise ValueError("RECLASSIFY_TO_DELIVERY is only valid when source_doc_type is 'BANK_REPLY'.")
+        if self.delivery_date and self.delivery_date > date.today():
+            raise ValueError("Delivery date cannot be in the future.")
+        return self
+
 class LGInstructionBase(BaseModel):
     lg_record_id: int = Field(..., description="ID of the LG record this instruction pertains to")
     instruction_type: str = Field(..., description="Type of instruction (e.g., 'EXTENSION', 'RELEASE', 'AMENDMENT', 'ACTIVATION')") # Removed 'REMINDER' as it's a sub-type

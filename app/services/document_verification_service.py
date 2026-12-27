@@ -376,6 +376,10 @@ class DocumentVerificationService:
             mismatches.append(
                 "Document Type Mismatch: Attached document appears to be an Original LG Issuance Letter, not the stamped delivery copy or courier slip for this instruction."
             )
+        elif doc_type == "BANK_AMENDMENT_ADVICE":
+            mismatches.append(
+                "Document Type Warning: Attached document appears to be a Bank Reply / Amendment Advice rather than Delivery Proof (a stamped corporate instruction copy or courier slip). If this is the bank's reply, please upload it under 'Record Bank Reply' instead."
+            )
         elif doc_type == "UNRELATED_DOCUMENT":
             mismatches.append(
                 "Document Irrelevance: Attached document does not appear to be related to banking delivery evidence."
@@ -580,6 +584,14 @@ class DocumentVerificationService:
         ):
             mismatches.append(
                 "Document Type Mismatch: Attached document appears to be an Original LG Issuance Letter, not a bank reply advice for this instruction."
+            )
+        elif detected_doc_type == "CORPORATE_INSTRUCTION_LETTER":
+            mismatches.append(
+                "Document Type Warning: Attached document appears to be a Corporate Instruction Letter (e.g., a stamped delivery copy) rather than a Bank Reply advice. If this is proof of delivery, please upload it under 'Record Delivery' instead."
+            )
+        elif detected_doc_type == "UNRELATED_DOCUMENT":
+            mismatches.append(
+                "Document Irrelevance Warning: Attached document does not appear to be a bank reply advice for this guarantee."
             )
 
         # --- 2c. Multi-Instruction Bank Reply Disambiguation (Item 2) ---

@@ -495,6 +495,35 @@ def delete_gcs_blob(gcs_uri: str) -> bool:
         return False
 
 
+def move_gcs_blob(source_gcs_uri: str, dest_blob_name: str) -> Optional[str]:
+    """
+    Copies an existing GCS blob to a new path within the same bucket and deletes the original.
+    Returns the new gs:// URI on success, or None if the move fails.
+    """
+    try:
+        bucket_name, src_blob_name = parse_gcs_uri(source_gcs_uri)
+        src_blob, resolved_src_name = resolve_gcs_blob(bucket_name, src_blob_name)
+        if resolved_src_name == dest_blob_name:
+            return f"gs://{bucket_name}/{dest_blob_name}"
+
+        client = _get_gcs_client()
+        if not client:
+            return None
+        bucket = client.bucket(bucket_name)
+        bucket.copy_blob(src_blob, bucket, dest_blob_name)
+        try:
+            src_blob.delete()
+        except Exception as del_err:
+            logger.warning(f"Copied GCS blob to {dest_blob_name} but failed to delete source {resolved_src_name}: {del_err}")
+
+        new_uri = f"gs://{bucket_name}/{dest_blob_name}"
+        logger.info(f"Moved GCS blob: {resolved_src_name} -> {dest_blob_name}")
+        return new_uri
+    except Exception as e:
+        logger.warning(f"Failed to move GCS blob {source_gcs_uri} -> {dest_blob_name}: {e}")
+        return None
+
+
 # --- Customer Data Export & Management ---
 
 def list_customer_blobs(customer_id: int, environment: Optional[str] = None, bucket_name: Optional[str] = None) -> List[Dict[str, Any]]:
