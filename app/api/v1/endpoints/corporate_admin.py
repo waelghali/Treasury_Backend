@@ -3539,3 +3539,167 @@ async def trigger_cbe_rates_sync(
             "source": latest.source if latest else "CBE_PORTAL_SYNC"
         }
     }
+
+
+# ==============================================================================
+# Weekly Automated Executive Bulletin (Opt-In, Live Preview, Send-Test, AI Log)
+# ==============================================================================
+
+class WeeklyBulletinPreferencesIn(BaseModel):
+    is_subscribed: bool = True
+    delivery_day: str = "sun"
+    preferred_language: str = "en"
+    include_fx_summary: bool = True
+    include_market_news: bool = True
+    include_ai_insights: bool = True
+
+
+def _get_or_create_bulletin_subscription(db: Session, user_id: int, customer_id: int):
+    from app.models.models_bulletin import WeeklyBulletinSubscription
+    sub = (
+        db.query(WeeklyBulletinSubscription)
+        .filter(WeeklyBulletinSubscription.user_id == user_id)
+        .first()
+    )
+    if not sub:
+        sub = WeeklyBulletinSubscription(
+            user_id=user_id,
+            customer_id=customer_id,
+            is_subscribed=False,
+        )
+        db.add(sub)
+        db.commit()
+        db.refresh(sub)
+    return sub
+
+
+@router.get("/weekly-bulletin/subscription", dependencies=[Depends(check_subscription_status)])
+def get_weekly_bulletin_subscription(
+    db: Session = Depends(get_db),
+    corporate_admin_context: TokenData = Depends(get_current_corporate_admin_context),
+):
+    sub = _get_or_create_bulletin_subscription(
+        db, corporate_admin_context.user_id, corporate_admin_context.customer_id
+    )
+    return {
+        "id": sub.id,
+        "is_subscribed": sub.is_subscribed,
+        "delivery_day": sub.delivery_day,
+        "preferred_language": sub.preferred_language,
+        "include_fx_summary": sub.include_fx_summary,
+        "include_market_news": sub.include_market_news,
+        "include_ai_insights": sub.include_ai_insights,
+        "section_weights": sub.section_weights,
+        "issue_count": sub.issue_count,
+        "last_sent_at": sub.last_sent_at.isoformat() if sub.last_sent_at else None,
+    }
+
+
+@router.put("/weekly-bulletin/subscription", dependencies=[Depends(check_subscription_status)])
+def update_weekly_bulletin_subscription(
+    payload: WeeklyBulletinPreferencesIn,
+    db: Session = Depends(get_db),
+    corporate_admin_context: TokenData = Depends(get_current_corporate_admin_context),
+):
+    sub = _get_or_create_bulletin_subscription(
+        db, corporate_admin_context.user_id, corporate_admin_context.customer_id
+    )
+    sub.is_subscribed = payload.is_subscribed
+    sub.delivery_day = payload.delivery_day
+    sub.preferred_language = payload.preferred_language
+    sub.include_fx_summary = payload.include_fx_summary
+    sub.include_market_news = payload.include_market_news
+    sub.include_ai_insights = payload.include_ai_insights
+    db.commit()
+    db.refresh(sub)
+    return {"success": True, "is_subscribed": sub.is_subscribed}
+
+
+@router.get("/weekly-bulletin/preview", dependencies=[Depends(check_subscription_status)])
+async def preview_weekly_bulletin(
+    refresh_news: bool = True,
+    db: Session = Depends(get_db),
+    corporate_admin_context: TokenData = Depends(get_current_corporate_admin_context),
+):
+    """Generates a live preview (HTML + structured data + AI evolution suggestions) without sending email."""
+    from app.services.weekly_bulletin_service import (
+        sync_free_market_news,
+        collect_weekly_bulletin_data,
+        generate_ai_bulletin_narrative,
+        render_weekly_bulletin_html,
+    )
+
+    if refresh_news:
+        await sync_free_market_news(db)
+
+    sub = _get_or_create_bulletin_subscription(
+        db, corporate_admin_context.user_id, corporate_admin_context.customer_id
+    )
+    data = collect_weekly_bulletin_data(db, corporate_admin_context.customer_id, subscription=sub)
+    lang = (sub.preferred_language or "en").lower()
+    narrative = await generate_ai_bulletin_narrative(data, include_ai=sub.include_ai_insights, language=lang)
+    html, theme_key = render_weekly_bulletin_html(data=data, narrative=narrative, subscription_id=sub.id, language=lang)
+    return {
+        "issue_number": data["issue_number"],
+        "theme_key": theme_key,
+        "data": data,
+        "narrative": narrative,
+        "ai_evolution_suggestions": narrative.get("evolution_suggestions", []),
+        "html": html,
+    }
+
+
+@router.post("/weekly-bulletin/send-test", dependencies=[Depends(check_subscription_status)])
+async def send_test_weekly_bulletin(
+    db: Session = Depends(get_db),
+    corporate_admin_context: TokenData = Depends(get_current_corporate_admin_context),
+):
+    """Builds and sends the Weekly Executive Bulletin immediately to the logged-in Corporate Admin."""
+    from app.services.weekly_bulletin_service import (
+        sync_free_market_news,
+        build_and_send_bulletin_for_subscription,
+    )
+
+    await sync_free_market_news(db)
+    sub = _get_or_create_bulletin_subscription(
+        db, corporate_admin_context.user_id, corporate_admin_context.customer_id
+    )
+    result = await build_and_send_bulletin_for_subscription(db, sub, send_now=True)
+    return {
+        "success": result["sent"],
+        "send_error": result["send_error"],
+        "snapshot_id": result["snapshot_id"],
+        "issue_number": result["issue_number"],
+        "theme_key": result["theme_key"],
+        "ai_evolution_suggestions": result["narrative"].get("evolution_suggestions", []),
+    }
+
+
+@router.get("/weekly-bulletin/evolution-log", dependencies=[Depends(check_subscription_status)])
+def get_weekly_bulletin_evolution_log(
+    db: Session = Depends(get_db),
+    corporate_admin_context: TokenData = Depends(get_current_corporate_admin_context),
+):
+    """Returns historical snapshots, feedback stats, and AI Gap-Advisor evolution suggestions."""
+    from app.models.models_bulletin import WeeklyBulletinSnapshot
+
+    snaps = (
+        db.query(WeeklyBulletinSnapshot)
+        .filter(WeeklyBulletinSnapshot.customer_id == corporate_admin_context.customer_id)
+        .order_by(WeeklyBulletinSnapshot.issue_number.desc())
+        .limit(12)
+        .all()
+    )
+    return [
+        {
+            "id": s.id,
+            "issue_number": s.issue_number,
+            "week_start": s.week_start.isoformat(),
+            "week_end": s.week_end.isoformat(),
+            "theme_key": s.theme_key,
+            "spotlight_key": s.spotlight_key,
+            "ai_evolution_notes": s.ai_evolution_notes,
+            "feedback_stats": s.feedback_stats,
+        }
+        for s in snaps
+    ]

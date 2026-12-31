@@ -581,3 +581,52 @@ def confirm_instruction_authenticity(
         db.rollback()
 
     return result
+
+
+@router.get("/weekly-bulletin/feedback")
+def record_weekly_bulletin_feedback(
+    token: str,
+    db: Session = Depends(get_db),
+):
+    """1-click signed feedback / unsubscribe handler from Weekly Executive Bulletin emails."""
+    from fastapi.responses import HTMLResponse
+    from app.models.models_bulletin import WeeklyBulletinSnapshot, WeeklyBulletinSubscription
+    from app.services.weekly_bulletin_service import verify_bulletin_action
+
+    parsed = verify_bulletin_action(token)
+    if not parsed:
+        return HTMLResponse("<h3>Invalid or expired bulletin link.</h3>", status_code=400)
+
+    sub_id, action, snap_id = parsed
+    sub = db.query(WeeklyBulletinSubscription).filter(WeeklyBulletinSubscription.id == sub_id).first()
+    if not sub:
+        return HTMLResponse("<h3>Subscription not found.</h3>", status_code=404)
+
+    message = "Thank you — your preference has been recorded and future editions will adapt automatically."
+    if action == "unsubscribe":
+        sub.is_subscribed = False
+        message = "You have been unsubscribed from the Grow Weekly Executive Bulletin. You can re-enable it anytime in Corporate Admin."
+    else:
+        weights = dict(sub.section_weights or {"attention": 1.0, "internal": 1.0, "fx": 1.0, "news": 1.0})
+        if action == "more_market":
+            weights["fx"] = round(min(2.0, weights.get("fx", 1.0) + 0.15), 2)
+            weights["news"] = round(min(2.0, weights.get("news", 1.0) + 0.15), 2)
+        elif action == "more_internal":
+            weights["internal"] = round(min(2.0, weights.get("internal", 1.0) + 0.15), 2)
+            weights["attention"] = round(min(2.0, weights.get("attention", 1.0) + 0.15), 2)
+        sub.section_weights = weights
+
+        if snap_id:
+            snap = db.query(WeeklyBulletinSnapshot).filter(WeeklyBulletinSnapshot.id == snap_id).first()
+            if snap:
+                stats = dict(snap.feedback_stats or {})
+                stats[action] = int(stats.get(action, 0)) + 1
+                snap.feedback_stats = stats
+
+    db.commit()
+    return HTMLResponse(
+        f"<div style='font-family:system-ui,sans-serif;max-width:480px;margin:60px auto;padding:28px;border:1px solid #e2e8f0;border-radius:12px;text-align:center;'>"
+        f"<h2 style='color:#0f172a;margin-top:0;'>Grow Executive Bulletin</h2>"
+        f"<p style='color:#334155;font-size:15px;'>{message}</p>"
+        f"</div>"
+    )

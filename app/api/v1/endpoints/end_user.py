@@ -6996,3 +6996,104 @@ async def force_issuance_handover(
     db.commit()
 
     return {"message": "Force handover request submitted for approval", "approval_request_id": approval_request.id}
+
+
+# ==============================================================================
+# Simplified Weekly Treasury Digest (End User Opt-In / Preview / Send-Test)
+# ==============================================================================
+
+from pydantic import BaseModel as _PydanticBaseModel
+
+
+class EndUserBulletinPreferencesIn(_PydanticBaseModel):
+    is_subscribed: bool = True
+    preferred_language: str = "en"
+    include_fx_summary: bool = True
+    include_market_news: bool = True
+
+
+def _get_or_create_eu_bulletin_sub(db: Session, user_id: int, customer_id: int):
+    from app.models.models_bulletin import WeeklyBulletinSubscription
+    sub = db.query(WeeklyBulletinSubscription).filter(WeeklyBulletinSubscription.user_id == user_id).first()
+    if not sub:
+        sub = WeeklyBulletinSubscription(
+            user_id=user_id,
+            customer_id=customer_id,
+            is_subscribed=False,
+        )
+        db.add(sub)
+        db.commit()
+        db.refresh(sub)
+    return sub
+
+
+@router.get("/weekly-bulletin/subscription")
+def get_eu_weekly_bulletin_subscription(
+    db: Session = Depends(get_db),
+    end_user_context: TokenData = Depends(get_current_end_user_context),
+):
+    sub = _get_or_create_eu_bulletin_sub(db, end_user_context.user_id, end_user_context.customer_id)
+    return {
+        "id": sub.id,
+        "is_subscribed": sub.is_subscribed,
+        "preferred_language": sub.preferred_language,
+        "include_fx_summary": sub.include_fx_summary,
+        "include_market_news": sub.include_market_news,
+        "include_ai_insights": sub.include_ai_insights,
+        "issue_count": sub.issue_count,
+        "last_sent_at": sub.last_sent_at.isoformat() if sub.last_sent_at else None,
+    }
+
+
+@router.put("/weekly-bulletin/subscription")
+def update_eu_weekly_bulletin_subscription(
+    payload: EndUserBulletinPreferencesIn,
+    db: Session = Depends(get_db),
+    end_user_context: TokenData = Depends(get_current_end_user_context),
+):
+    sub = _get_or_create_eu_bulletin_sub(db, end_user_context.user_id, end_user_context.customer_id)
+    sub.is_subscribed = payload.is_subscribed
+    sub.preferred_language = payload.preferred_language
+    sub.include_fx_summary = payload.include_fx_summary
+    sub.include_market_news = payload.include_market_news
+    db.commit()
+    return {"success": True, "is_subscribed": sub.is_subscribed}
+
+
+@router.get("/weekly-bulletin/preview")
+async def preview_eu_weekly_bulletin(
+    refresh_news: bool = True,
+    db: Session = Depends(get_db),
+    end_user_context: TokenData = Depends(get_current_end_user_context),
+):
+    from app.services.weekly_bulletin_service import (
+        sync_free_market_news,
+        collect_weekly_bulletin_data,
+        generate_ai_bulletin_narrative,
+        render_weekly_bulletin_html,
+    )
+    if refresh_news:
+        await sync_free_market_news(db)
+    sub = _get_or_create_eu_bulletin_sub(db, end_user_context.user_id, end_user_context.customer_id)
+    data = collect_weekly_bulletin_data(db, end_user_context.customer_id, subscription=sub)
+    lang = (sub.preferred_language or "en").lower()
+    narrative = await generate_ai_bulletin_narrative(data, include_ai=sub.include_ai_insights, language=lang)
+    html, theme_key = render_weekly_bulletin_html(
+        data=data, narrative=narrative, subscription_id=sub.id, is_end_user=True, language=lang
+    )
+    return {"issue_number": data["issue_number"], "theme_key": theme_key, "html": html}
+
+
+@router.post("/weekly-bulletin/send-test")
+async def send_test_eu_weekly_bulletin(
+    db: Session = Depends(get_db),
+    end_user_context: TokenData = Depends(get_current_end_user_context),
+):
+    from app.services.weekly_bulletin_service import (
+        sync_free_market_news,
+        build_and_send_bulletin_for_subscription,
+    )
+    await sync_free_market_news(db)
+    sub = _get_or_create_eu_bulletin_sub(db, end_user_context.user_id, end_user_context.customer_id)
+    res = await build_and_send_bulletin_for_subscription(db, sub, send_now=True)
+    return {"success": res["sent"], "send_error": res["send_error"], "issue_number": res["issue_number"]}

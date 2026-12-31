@@ -27,7 +27,7 @@ from app.models import (
     LGRecord, LgStatus, Customer, User, Bank, CustomerEntity,
     InternalOwnerContact, Currency, LGInstruction
 )
-from app.models.models_issuance import IssuanceRequest, IssuanceFacility
+from app.models.models_issuance import IssuanceRequest, IssuanceFacility, IssuedLGRecord, IssuanceMaintenanceAction
 from app.models.models_quotation import (
     QuotationRequest, QuotationLeg, QuotationBankAssignment,
     QuotationOffer, QuotationTBillOffer, QuotationBank
@@ -676,8 +676,21 @@ class AIQueryAssistantService:
             return {"suggested_level": 0, "topic": "system", "intent": "get_audit_history", "parameters": {"scope": scope}}
 
         # 6. Action Center & To-Dos
-        if any(kw in q_lower for kw in ["action center", "awaiting bank reply", "awaiting reply", "pending print", "undelivered", "instructions awaiting"]):
-            return {"suggested_level": 1, "topic": "treasury", "intent": "get_action_center_summary", "parameters": {}}
+        if any(kw in q_lower for kw in [
+            "action center", "awaiting bank reply", "awaiting reply",
+            "pending print", "undelivered", "instructions awaiting",
+            "critical instruction", "instructions about to expire",
+            "expiring instruction", "instructions expiring"
+        ]):
+            ac_params: Dict[str, Any] = {}
+            if any(kw in q_lower for kw in ["undelivered", "pending print", "not delivered", "pending delivery"]):
+                ac_params["focus"] = "undelivered"
+            if any(kw in q_lower for kw in ["critical", "urgent", "high priority", "liquidation", "overdue"]):
+                ac_params["critical_only"] = True
+            if any(kw in q_lower for kw in ["expir", "about to expire", "due soon"]):
+                ac_params["expiring_only"] = True
+                ac_params["days"] = 30
+            return {"suggested_level": 1, "topic": "treasury", "intent": "get_action_center_summary", "parameters": ac_params}
 
         # 7. Bank Facilities & Headroom
         if any(kw in q_lower for kw in ["facility", "facilities", "headroom", "credit limit", "credit line", "facility utilization", "available limit"]):
@@ -1310,15 +1323,37 @@ class AIQueryAssistantService:
             inst_q = db.query(LGInstruction).join(LGRecord).filter(
                 LGRecord.customer_id == customer_id,
                 LGInstruction.is_deleted == False
+            ).options(
+                joinedload(LGInstruction.lg_record).joinedload(LGRecord.lg_currency),
+                joinedload(LGInstruction.lg_record).joinedload(LGRecord.issuing_bank),
             )
             if safe_eids is not None:
                 inst_q = inst_q.filter(LGRecord.beneficiary_corporate_id.in_(safe_eids))
             instructions = inst_q.all()
+
+            iss_maint_q = db.query(IssuanceMaintenanceAction).join(
+                IssuedLGRecord, IssuedLGRecord.id == IssuanceMaintenanceAction.issued_lg_id
+            ).filter(
+                IssuedLGRecord.customer_id == customer_id,
+                IssuanceMaintenanceAction.is_deleted == False,
+                IssuanceMaintenanceAction.letter_generated_path.isnot(None),
+                IssuanceMaintenanceAction.delivery_date.is_(None),
+                IssuanceMaintenanceAction.status.in_(["APPROVED", "EXECUTED"]),
+            ).options(
+                joinedload(IssuanceMaintenanceAction.issued_lg)
+            )
+            if safe_eids is not None:
+                iss_maint_q = iss_maint_q.join(
+                    IssuanceRequest, IssuedLGRecord.request_id == IssuanceRequest.id
+                ).filter(IssuanceRequest.issuing_entity_id.in_(safe_eids))
+            undelivered_issuance_actions = iss_maint_q.all()
+
             pending_issuance = issuance_base.filter(
                 IssuanceRequest.status.in_(["PENDING_APPROVAL", "SUBMITTED", "PENDING"])
             ).all()
             return {
                 "instructions": instructions,
+                "undelivered_issuance_actions": undelivered_issuance_actions,
                 "pending_issuance": pending_issuance
             }
 
@@ -2002,18 +2037,172 @@ class AIQueryAssistantService:
 
         if intent == "get_action_center_summary":
             instructions = query_result.get("instructions", [])
+            undelivered_issuance_actions = query_result.get("undelivered_issuance_actions", [])
             pending_issuance = query_result.get("pending_issuance", [])
+            q_params = self._get_query_params(customer_id, user_id)
+            focus = q_params.get("focus")
+            critical_only = bool(q_params.get("critical_only"))
+            expiring_only = bool(q_params.get("expiring_only"))
+            expiry_window_days = int(q_params.get("days") or 30)
+            today = datetime.now(timezone.utc).date()
 
-            undelivered = sum(1 for i in instructions if i.delivery_date is None and i.bank_reply_date is None)
-            awaiting_reply = sum(1 for i in instructions if i.delivery_date is not None and i.bank_reply_date is None)
+            def _to_date(val):
+                if val is None:
+                    return None
+                return val.date() if isinstance(val, datetime) else val
 
-            lines = [
-                f"⚡ **Operational Action Center Summary**:\n",
-                f"- **Instructions Awaiting Bank Reply**: **{awaiting_reply}** item(s)",
-                f"- **Undelivered Physical Instructions**: **{undelivered}** item(s)",
-                f"- **Issuance Requests Awaiting Approval**: **{len(pending_issuance)}** item(s)\n",
-                f"👉 [Open Action Center]({nav_base}/action-center)"
+            def _assess_undelivered(inst_type: str, exp_val, issued_val):
+                t_upper = (inst_type or "").upper()
+                is_crit = False
+                is_exp = False
+                reasons: List[str] = []
+
+                if "LIQUIDAT" in t_upper:
+                    is_crit = True
+                    reasons.append("Critical type (Liquidation / Claim)" if "CANCEL" not in t_upper else "Critical type (Cancel Liquidation)")
+                elif "ACTIVATE" in t_upper:
+                    is_crit = True
+                    reasons.append("Critical type (Activate Non-Operative)")
+
+                exp_d = _to_date(exp_val)
+                if exp_d is not None:
+                    days_left = (exp_d - today).days
+                    if days_left < 0:
+                        is_crit = True
+                        is_exp = True
+                        reasons.append(f"LG expired {abs(days_left)}d ago ({exp_d.strftime('%Y-%m-%d')})")
+                    elif days_left <= 14:
+                        is_crit = True
+                        is_exp = True
+                        reasons.append(f"LG expires in {days_left}d ({exp_d.strftime('%Y-%m-%d')})")
+                    elif days_left <= expiry_window_days:
+                        is_exp = True
+                        reasons.append(f"LG expires in {days_left}d ({exp_d.strftime('%Y-%m-%d')})")
+
+                issued_d = _to_date(issued_val)
+                if issued_d is not None:
+                    age_days = (today - issued_d).days
+                    if age_days >= 3:
+                        is_crit = True
+                        reasons.append(f"Overdue delivery ({age_days}d since issuance)")
+
+                return is_crit, is_exp, reasons
+
+            undelivered_custody = [
+                i for i in instructions
+                if i.delivery_date is None
+                and i.bank_reply_date is None
+                and (i.status or "").lower() not in ("canceled", "cancelled")
             ]
+            awaiting_reply = sum(
+                1 for i in instructions
+                if i.delivery_date is not None and i.bank_reply_date is None
+            )
+
+            assessed_items: List[Dict[str, Any]] = []
+            for inst in undelivered_custody:
+                lg = inst.lg_record
+                is_crit, is_exp, reasons = _assess_undelivered(
+                    inst.instruction_type,
+                    lg.expiry_date if lg else None,
+                    inst.instruction_date,
+                )
+                assessed_items.append({
+                    "module": "Custody",
+                    "serial": inst.serial_number,
+                    "type": inst.instruction_type,
+                    "lg_number": lg.lg_number if lg else f"LG #{inst.lg_record_id}",
+                    "lg_record": lg,
+                    "is_critical": is_crit,
+                    "is_expiring": is_exp,
+                    "reasons": reasons,
+                })
+
+            for act in undelivered_issuance_actions:
+                ilg = act.issued_lg
+                exp_val = (ilg.bank_lg_expiry_date or ilg.expiry_date) if ilg else None
+                is_crit, is_exp, reasons = _assess_undelivered(
+                    act.action_type,
+                    exp_val,
+                    act.created_at,
+                )
+                assessed_items.append({
+                    "module": "Issuance",
+                    "serial": act.letter_serial_number or f"MAINT-{act.id}",
+                    "type": act.action_type,
+                    "lg_number": (ilg.bank_lg_number or ilg.lg_ref_number) if ilg else f"Issued LG #{act.issued_lg_id}",
+                    "lg_record": None,
+                    "is_critical": is_crit,
+                    "is_expiring": is_exp,
+                    "reasons": reasons,
+                })
+
+            total_undelivered = len(assessed_items)
+            flagged_items = [
+                item for item in assessed_items
+                if (
+                    (critical_only and expiring_only and (item["is_critical"] or item["is_expiring"]))
+                    or (critical_only and not expiring_only and item["is_critical"])
+                    or (expiring_only and not critical_only and item["is_expiring"])
+                    or (not critical_only and not expiring_only and (item["is_critical"] or item["is_expiring"]))
+                )
+            ]
+
+            for item in (flagged_items if (critical_only or expiring_only) else assessed_items)[:10]:
+                lg = item.get("lg_record")
+                if lg is not None:
+                    references.append({
+                        "lg_id": lg.id,
+                        "lg_number": lg.lg_number,
+                        "expiry_date": lg.expiry_date.strftime("%Y-%m-%d") if lg.expiry_date else None,
+                        "amount": float(lg.lg_amount) if lg.lg_amount is not None else None,
+                        "currency": lg.lg_currency.iso_code if lg.lg_currency else None,
+                    })
+
+            if critical_only or expiring_only:
+                if critical_only and expiring_only:
+                    criteria_lbl = f"critical or expiring within {expiry_window_days} days"
+                elif critical_only:
+                    criteria_lbl = "critical"
+                else:
+                    criteria_lbl = f"about to expire (within {expiry_window_days} days)"
+
+                if flagged_items:
+                    lines = [
+                        f"⚠️ **Yes — {len(flagged_items)} undelivered instruction(s) are {criteria_lbl}** (out of **{total_undelivered}** total undelivered):\n"
+                    ]
+                    for item in flagged_items[:10]:
+                        reason_str = "; ".join(item["reasons"])
+                        lines.append(
+                            f"- **[{item['module']}] `{item['serial']}`** ({item['type']}) on LG `{item['lg_number']}` — *{reason_str}*"
+                        )
+                    if len(flagged_items) > 10:
+                        lines.append(f"- *...and {len(flagged_items) - 10} more.*")
+                else:
+                    lines = [
+                        f"✅ **No — 0 undelivered instructions are {criteria_lbl}** (out of **{total_undelivered}** total undelivered instruction(s))."
+                    ]
+                lines.append(f"\n👉 [Open Action Center]({nav_base}/action-center)")
+            else:
+                lines = [
+                    f"⚡ **Operational Action Center Summary**:\n",
+                    f"- **Instructions Awaiting Bank Reply**: **{awaiting_reply}** item(s)",
+                    f"- **Undelivered Physical Instructions**: **{total_undelivered}** item(s)"
+                    + (f" ({len(undelivered_custody)} Custody, {len(undelivered_issuance_actions)} Issuance)" if undelivered_issuance_actions else ""),
+                    f"- **Issuance Requests Awaiting Approval**: **{len(pending_issuance)}** item(s)",
+                ]
+                if flagged_items:
+                    lines.append(f"- ⚠️ **Critical / Expiring Soon (Undelivered)**: **{len(flagged_items)}** item(s)")
+                    for item in flagged_items[:5]:
+                        reason_str = "; ".join(item["reasons"])
+                        lines.append(
+                            f"  - **[{item['module']}] `{item['serial']}`** ({item['type']}) on LG `{item['lg_number']}` — *{reason_str}*"
+                        )
+                elif focus == "undelivered" and assessed_items:
+                    for item in assessed_items[:5]:
+                        lines.append(f"  - **[{item['module']}] `{item['serial']}`** ({item['type']}) on LG `{item['lg_number']}`")
+                lines.append(f"\n👉 [Open Action Center]({nav_base}/action-center)")
+
             suggested_chips = [
                 {"label": "⏳ View Pending Approvals", "query": "show pending approvals"},
                 {"label": "📤 View Issuance Pipeline", "query": "show issuance pipeline"},

@@ -1074,6 +1074,25 @@ def configure_app_instance(fastapi_app: FastAPI):
                 "hours": [16],
                 "minute": 30,
                 "args": []
+            },
+            {
+                "func": app_background_tasks.run_market_news_rss_sync,
+                "id": "market_news_rss_sync_job",
+                "name": "Free Central Bank & Macro RSS News Sync",
+                "hours": [1, 7, 13, 19],
+                "minute": 20,
+                "args": []
+            },
+            {
+                "func": app_background_tasks.run_weekly_corporate_bulletin,
+                "id": "weekly_corporate_bulletin_job",
+                "name": "Weekly Corporate Admin Executive Bulletin",
+                "cron_kwargs": {
+                    "day_of_week": "sun",
+                    "hour": 8,
+                    "minute": 0
+                },
+                "args": []
             }
         ]
 

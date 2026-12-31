@@ -3247,4 +3247,51 @@ async def run_quiet_times_dealer_mobile_reminders(db: Session):
         logger.error(f"Error in quiet-times dealer reminder job: {e}", exc_info=True)
 
 
+async def run_market_news_rss_sync(db: Session):
+    """Syncs free CBE + official central-bank/macro RSS feeds into MarketNewsItem."""
+    logger.info("Running free market & central bank RSS news sync...")
+    try:
+        from app.services.weekly_bulletin_service import sync_free_market_news
+        res = await sync_free_market_news(db)
+        logger.info(f"Free market news sync complete: {res.get('inserted', 0)} new items.")
+    except Exception as e:
+        logger.error(f"Error in market news RSS sync: {e}", exc_info=True)
+
+
+async def run_weekly_corporate_bulletin(db: Session):
+    """Sends the Weekly Automated Executive Bulletin to all opted-in Corporate Admins."""
+    logger.info("Running Weekly Corporate Executive Bulletin dispatch...")
+    try:
+        from app.models.models_bulletin import WeeklyBulletinSubscription
+        from app.services.weekly_bulletin_service import (
+            sync_free_market_news,
+            build_and_send_bulletin_for_subscription,
+        )
+
+        # Refresh news once globally before iterating subscribers
+        await sync_free_market_news(db)
+
+        subs = (
+            db.query(WeeklyBulletinSubscription)
+            .filter(
+                WeeklyBulletinSubscription.is_subscribed == True,
+                WeeklyBulletinSubscription.is_deleted == False,
+            )
+            .all()
+        )
+        sent_count = 0
+        for sub in subs:
+            try:
+                res = await build_and_send_bulletin_for_subscription(db, sub, send_now=True)
+                if res.get("sent"):
+                    sent_count += 1
+            except Exception as sub_err:
+                logger.warning(f"Weekly bulletin failed for subscription {sub.id}: {sub_err}")
+                db.rollback()
+        logger.info(f"Weekly Corporate Bulletin dispatch complete: {sent_count}/{len(subs)} sent.")
+    except Exception as e:
+        logger.error(f"Error in weekly corporate bulletin job: {e}", exc_info=True)
+
+
+
 

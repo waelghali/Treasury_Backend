@@ -49,7 +49,7 @@ APPROVED_OPERATIONS: Dict[str, Dict[str, Any]] = {
     "general_treasury": {"params": {"term": str}},
     "complex_analysis": {"params": {"query": str}},
     "get_issuance_summary": {"params": {"status": str, "currency": str}},
-    "get_action_center_summary": {"params": {}},
+    "get_action_center_summary": {"params": {"focus": str, "critical_only": bool, "expiring_only": bool, "days": int}},
     "get_top_beneficiaries": {"params": {"limit": int, "scope": str}},
     "get_top_issuers": {"params": {"limit": int}},
     "get_entity_distribution": {"params": {}},

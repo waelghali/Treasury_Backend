@@ -6356,5 +6356,221 @@ async def send_system_owner_composed_email(
     }
 
 
+# ==============================================================================
+# Weekly Executive Bulletin — Subscriber Directory & Controls (System Owner)
+# ==============================================================================
+
+class SystemOwnerBulletinToggleIn(BaseModel):
+    is_subscribed: bool
+
+
+@router.get("/weekly-bulletin/subscribers")
+def list_weekly_bulletin_subscribers(
+    role: Optional[str] = None,
+    db: Session = Depends(get_db),
+    current_user: TokenData = Depends(get_current_system_owner),
+):
+    """Lists all Corporate Admins (and optionally End Users) with their Weekly Bulletin status."""
+    from app.models.models import Customer, User, UserRole
+    from app.models.models_bulletin import WeeklyBulletinSubscription
+
+    query = (
+        db.query(User, Customer.name.label("customer_name"))
+        .join(Customer, User.customer_id == Customer.id)
+        .filter(User.is_deleted == False, Customer.is_deleted == False)
+    )
+    if role and role.lower() in ("corporate_admin", "end_user"):
+        target_role = UserRole.CORPORATE_ADMIN if role.lower() == "corporate_admin" else UserRole.END_USER
+        query = query.filter(User.role == target_role)
+    else:
+        query = query.filter(User.role.in_([UserRole.CORPORATE_ADMIN, UserRole.END_USER]))
+
+    rows = query.order_by(Customer.name.asc(), User.role.asc(), User.email.asc()).all()
+    subs_by_user = {
+        s.user_id: s
+        for s in db.query(WeeklyBulletinSubscription).all()
+    }
+
+    result = []
+    for u, customer_name in rows:
+        sub = subs_by_user.get(u.id)
+        result.append({
+            "user_id": u.id,
+            "email": u.email,
+            "role": u.role.value if hasattr(u.role, "value") else str(u.role),
+            "customer_id": u.customer_id,
+            "customer_name": customer_name,
+            "is_subscribed": bool(sub.is_subscribed) if sub else False,
+            "issue_count": sub.issue_count if sub else 0,
+            "last_sent_at": sub.last_sent_at.isoformat() if (sub and sub.last_sent_at) else None,
+        })
+    return {
+        "total_users": len(result),
+        "subscribed_count": sum(1 for r in result if r["is_subscribed"]),
+        "unsubscribed_count": sum(1 for r in result if not r["is_subscribed"]),
+        "subscribers": result,
+    }
+
+
+@router.put("/weekly-bulletin/subscribers/{user_id}")
+def toggle_weekly_bulletin_subscriber(
+    user_id: int,
+    payload: SystemOwnerBulletinToggleIn,
+    db: Session = Depends(get_db),
+    current_user: TokenData = Depends(get_current_system_owner),
+):
+    """Allows the System Owner to subscribe or unsubscribe a Corporate Admin or End User."""
+    from app.models.models import User
+    from app.models.models_bulletin import WeeklyBulletinSubscription
+
+    user = db.query(User).filter(User.id == user_id, User.is_deleted == False).first()
+    if not user or not user.customer_id:
+        raise HTTPException(status_code=404, detail="User not found or has no organization.")
+
+    sub = db.query(WeeklyBulletinSubscription).filter(WeeklyBulletinSubscription.user_id == user_id).first()
+    if not sub:
+        sub = WeeklyBulletinSubscription(
+            user_id=user.id,
+            customer_id=user.customer_id,
+            is_subscribed=payload.is_subscribed,
+        )
+        db.add(sub)
+    else:
+        sub.is_subscribed = payload.is_subscribed
+    db.commit()
+    return {"success": True, "user_id": user.id, "is_subscribed": sub.is_subscribed}
+
+
+@router.post("/weekly-bulletin/subscribers/{user_id}/send-test")
+async def system_owner_send_test_bulletin(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_user: TokenData = Depends(get_current_system_owner),
+):
+    """Sends a live Weekly Bulletin email immediately to the specified user."""
+    from app.models.models import User
+    from app.models.models_bulletin import WeeklyBulletinSubscription
+    from app.services.weekly_bulletin_service import (
+        sync_free_market_news,
+        build_and_send_bulletin_for_subscription,
+    )
+
+    user = db.query(User).filter(User.id == user_id, User.is_deleted == False).first()
+    if not user or not user.customer_id:
+        raise HTTPException(status_code=404, detail="User not found or has no organization.")
+
+    await sync_free_market_news(db)
+    sub = db.query(WeeklyBulletinSubscription).filter(WeeklyBulletinSubscription.user_id == user_id).first()
+    if not sub:
+        sub = WeeklyBulletinSubscription(user_id=user.id, customer_id=user.customer_id, is_subscribed=False)
+        db.add(sub)
+        db.commit()
+        db.refresh(sub)
+
+    res = await build_and_send_bulletin_for_subscription(db, sub, send_now=True)
+    return {
+        "success": res["sent"],
+        "send_error": res["send_error"],
+        "issue_number": res["issue_number"],
+    }
+
+
+class EvolutionDirectiveStatusIn(BaseModel):
+    status: str  # "approved" | "dismissed" | "pending"
+
+
+@router.get("/weekly-bulletin/evolution-items")
+def list_weekly_bulletin_evolution_items(
+    db: Session = Depends(get_db),
+    current_user: TokenData = Depends(get_current_system_owner),
+):
+    """Lists AI Gap-Advisor suggestions and System-Owner-approved directives."""
+    from app.models.models_bulletin import WeeklyBulletinDirective, WeeklyBulletinSnapshot
+
+    # Backfill any suggestions from snapshots that aren't yet in weekly_bulletin_directives
+    existing_lower = {
+        (r[0] or "").strip().lower()
+        for r in db.query(WeeklyBulletinDirective.suggestion_text).all()
+    }
+    added = 0
+    recent_snaps = (
+        db.query(WeeklyBulletinSnapshot)
+        .order_by(WeeklyBulletinSnapshot.id.desc())
+        .limit(20)
+        .all()
+    )
+    for snap in recent_snaps:
+        for raw_s in (snap.ai_evolution_notes or []):
+            clean_s = str(raw_s or "").strip()
+            if len(clean_s) >= 12 and clean_s.lower() not in existing_lower:
+                existing_lower.add(clean_s.lower())
+                db.add(
+                    WeeklyBulletinDirective(
+                        suggestion_text=clean_s,
+                        status="pending",
+                        source_issue=snap.issue_number,
+                    )
+                )
+                added += 1
+    if added > 0:
+        db.commit()
+
+    rows = (
+        db.query(WeeklyBulletinDirective)
+        .filter(WeeklyBulletinDirective.status.in_(["pending", "approved"]))
+        .order_by(WeeklyBulletinDirective.id.desc())
+        .limit(30)
+        .all()
+    )
+    return {
+        "approved": [
+            {
+                "id": r.id,
+                "suggestion_text": r.suggestion_text,
+                "status": r.status,
+                "source_issue": r.source_issue,
+                "decided_at": r.decided_at.isoformat() if r.decided_at else None,
+            }
+            for r in rows if r.status == "approved"
+        ],
+        "pending": [
+            {
+                "id": r.id,
+                "suggestion_text": r.suggestion_text,
+                "status": r.status,
+                "source_issue": r.source_issue,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+            }
+            for r in rows if r.status == "pending"
+        ],
+    }
+
+
+@router.put("/weekly-bulletin/evolution-items/{item_id}")
+def update_weekly_bulletin_evolution_item(
+    item_id: int,
+    payload: EvolutionDirectiveStatusIn,
+    db: Session = Depends(get_db),
+    current_user: TokenData = Depends(get_current_system_owner),
+):
+    """Approves or dismisses an AI Gap-Advisor suggestion. Approved items are injected into future prompts."""
+    from datetime import datetime, timezone
+    from app.models.models_bulletin import WeeklyBulletinDirective
+
+    new_status = (payload.status or "").strip().lower()
+    if new_status not in ("approved", "dismissed", "pending"):
+        raise HTTPException(status_code=400, detail="Invalid status. Use approved, dismissed, or pending.")
+
+    item = db.query(WeeklyBulletinDirective).filter(WeeklyBulletinDirective.id == item_id).first()
+    if not item:
+        raise HTTPException(status_code=404, detail="Evolution item not found.")
+
+    item.status = new_status
+    item.decided_by_user_id = current_user.user_id
+    item.decided_at = datetime.now(timezone.utc)
+    db.commit()
+    return {"success": True, "id": item.id, "status": item.status}
+
+
 # Make sure the router inclusion remains at the bottom
 router.include_router(trial_router, prefix="/trial", tags=["Trial Registration"])
